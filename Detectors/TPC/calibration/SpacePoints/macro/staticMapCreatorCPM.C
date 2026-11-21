@@ -1045,6 +1045,25 @@ struct SectorVeto {
   }
 };
 
+/// Cluster z on one drift reference (driftNorm "vD0 t00 bA bC", as FINE_DRIFT_NORM of fineMapCreatorGBL.C): the TPC z of a residual file
+/// is on the file's own drift reference (records tree TPCVDriftRef / TPCDriftTimeOffsetRef); every cluster z and residual dz get
+///   s * ((1 - vD0 / vD_file - b_side) * L + vD0 * (t00 - t0_file)),   L = 250 cm - |z|, s = +1 A, -1 C
+/// = the common reference (vD0, t00) minus the window's vD slope b (vD = vD0 (1 + b), t0 constant for the run; o2_macros
+/// gsi/dcaseries/vdJointFit.C outMode 3 vdTable.txt): the coarse map of the window on the frame of the joint vD fit.
+struct DriftNorm {
+  bool on = false;
+  double vD0 = 0.;              ///< common reference vD, cm/us
+  double t00 = 0.;              ///< common reference t0, us
+  std::array<double, 2> b = {}; ///< the window's vD / vD0 - 1, A and C
+  bool parse(const std::string& values)
+  {
+    std::istringstream in(values);
+    in >> vD0 >> t00 >> b[0] >> b[1];
+    on = !in.fail() && vD0 > 0.;
+    return on;
+  }
+};
+
 /// Per voxel (both charges together) the moments of the residual slope sums in the regressors r = (u, v_L, v_R) of the sector-edge fluctuations
 /// (edgeTableFile): u = IDC of the voxel's side, v_L / v_R = edge dipole of the sector's low-y / high-y boundary (all centred). Per
 /// channel the first moments sum r_k S (k = 0..2) and the second moments sum r_k r_l S (pairs (0,0) (0,1) (0,2) (1,1) (1,2) (2,2)) of
@@ -1149,6 +1168,8 @@ struct TFPackage {
   std::array<float, EdgeTable::NColumns> edge{}; // centred edge-table row of this TF (IDC A, IDC C, v_0..v_35); NaN = no value
   bool hasEdge = false;                          // the edge table has an entry for this TF
   std::vector<SectorVetoRange> veto;             // sector / phi ranges vetoed in this TF (vetoSectorFile); empty: none
+  float driftF = 0.f;                            // driftNorm: 1 - vD0 / vD of the TF's file (DriftNorm)
+  float driftDt = 0.f;                           // driftNorm: vD0 * (t00 - t0 of the TF's file), cm
   std::vector<TrackDataCompact> trackRefsVec;
   std::vector<TrackData> trackDataVec;
   std::vector<UnbinnedResid> unbinnedResidualsVec;
@@ -1271,19 +1292,20 @@ void doFileProcessing(const int iThread,
                       const float maxDistIntCls,
                       const int nY2XBins,
                       const int nZ2XBins,
-                      std::vector<VoxelData>& voxels,                    // flat [sec*152*nY2XBins*nZ2XBins + ix*nY2XBins*nZ2XBins + iy*nZ2XBins + iz] -- shared across threads, one instance per voxel
-                      std::vector<std::array<ChargeSums, 2>>& slopeSums, // same index as voxels, [charge]; guarded by the voxel's mutex; empty: residual slope method off
-                      const IdcTable& idcTable,                          // IDC per TF for idcMoments
+                      std::vector<VoxelData>& voxels,                     // flat [sec*152*nY2XBins*nZ2XBins + ix*nY2XBins*nZ2XBins + iy*nZ2XBins + iz] -- shared across threads, one instance per voxel
+                      std::vector<std::array<ChargeSums, 2>>& slopeSums,  // same index as voxels, [charge]; guarded by the voxel's mutex; empty: residual slope method off
+                      const IdcTable& idcTable,                           // IDC per TF for idcMoments
                       std::vector<std::array<IdcMoments, 2>>& idcMoments, // as slopeSums; empty: no IDC moments
                       std::atomic<long>& nTFsWithoutIDC,
-                      const EdgeTable& edgeTable,                            // regressors of the sector-edge fluctuations per second
-                      std::vector<EdgeMoments>& edgeMoments,                // same index as voxels, both charges together; empty: no edge moments
+                      const EdgeTable& edgeTable,            // regressors of the sector-edge fluctuations per second
+                      std::vector<EdgeMoments>& edgeMoments, // same index as voxels, both charges together; empty: no edge moments
                       std::atomic<long>& nTFsWithoutEdge,
                       const SectorVeto& sectorVeto, // time veto per sector and phi range; empty: off
                       std::atomic<long>& nTFsWithVeto,
-                      const int slopeWeightMode,   // see staticMapCreatorCPM
-                      const float slopeWeightFloor, // see staticMapCreatorCPM
-                      const float slopeWeightCovScale, // see staticMapCreatorCPM
+                      const DriftNorm& driftNorm,        // cluster z on one drift reference; off: as stored
+                      const int slopeWeightMode,         // see staticMapCreatorCPM
+                      const float slopeWeightFloor,      // see staticMapCreatorCPM
+                      const float slopeWeightCovScale,   // see staticMapCreatorCPM
                       const float slopeWeightQ2PtSigRef, // see staticMapCreatorCPM
                       std::vector<Long64_t>& totalBytesReadPerf_thread,
                       std::vector<size_t>& lumiEntriesCTP_thread,
@@ -1571,6 +1593,28 @@ void doFileProcessing(const int iThread,
       LOGP(error, "[Thread{}] 'firstTForbit' has fewer entries than the residual tree has TFs ({} vs {}) in file {}. Skipping file!", iThread,
            combinedOrbits.size(), nTFEntries, fileName);
       continue;
+    }
+    // driftNorm: the drift reference the TPC z of this file was made with (one value per file; read after the orbits, as
+    // fineMapCreatorGBL.C, since the records reader is done with the tree here)
+    float fileDriftF = 0.f;
+    float fileDriftDt = 0.f;
+    if (driftNorm.on) {
+      auto* recordsTree = treeRecords->GetTree();
+      float refVD = 0.f;
+      float refT0 = 0.f;
+      if (!recordsTree->GetBranch("TPCVDriftRef") || !recordsTree->GetBranch("TPCDriftTimeOffsetRef")) {
+        LOGP(fatal, "[Thread{}] driftNorm: no TPCVDriftRef / TPCDriftTimeOffsetRef in the records of {}", iThread, fileName);
+      }
+      recordsTree->SetBranchAddress("TPCVDriftRef", &refVD);
+      recordsTree->SetBranchAddress("TPCDriftTimeOffsetRef", &refT0);
+      recordsTree->GetEntry(0);
+      recordsTree->ResetBranchAddresses();
+      if (!(refVD > 0.f)) {
+        LOGP(fatal, "[Thread{}] driftNorm: TPCVDriftRef {} in {}", iThread, refVD, fileName);
+      }
+      fileDriftF = 1. - driftNorm.vD0 / refVD;
+      fileDriftDt = driftNorm.vD0 * (driftNorm.t00 - refT0);
+      LOGP(info, "[Thread{}] driftNorm: {} has vD {} cm/us, t0 {} us", iThread, fileName, refVD, refT0);
     }
 
     // Set timeStamp for processing, get this file's [min,max] orbit-derived time range, and find the
@@ -1977,6 +2021,8 @@ void doFileProcessing(const int iThread,
             ++nTFsWithVeto;
           }
         }
+        pkg->driftF = fileDriftF;
+        pkg->driftDt = fileDriftDt;
         pkg->trackRefsVec = **trackRefs;
         pkg->trackDataVec = **trackData;
         pkg->unbinnedResidualsVec = **unbinnedResiduals;
@@ -2108,6 +2154,15 @@ void doFileProcessing(const int iThread,
           // back on the 1/64-pad cluster grid (undoes the packing shift, see snapClusterY), before the edge cut and the binning
           yPos = snapClusterY(yPos, padWidthByRow[residIn.row], padAtYZeroByRow[residIn.row]);
           float zPos = residIn.z * param::MaxZ / 0x7fff + residIn.dz * param::MaxResid / 0x7fff;
+          float dzRes = residIn.dz * param::MaxResid / 0x7fff;
+          // driftNorm: cluster z and residual dz from the file's drift reference onto the common one, minus the window's vD slope (DriftNorm)
+          if (driftNorm.on) {
+            const float sideSign = sec < 18 ? 1.f : -1.f;
+            const float driftLength = 250.f - std::abs(zPos);
+            const float driftShift = sideSign * ((pkg->driftF - float(driftNorm.b[sec < 18 ? 0 : 1])) * driftLength + pkg->driftDt);
+            zPos += driftShift;
+            dzRes += driftShift;
+          }
           // per-cluster correction of the cluster-position biases of the reconstruction (pad-phase S-curve, sector-edge truncation;
           // ClusterBiasCorrection.h) on the snapped position, before the edge cut and the binning; also added to the residual
           float clusterBiasDy = 0.f;
@@ -2216,11 +2271,11 @@ void doFileProcessing(const int iThread,
             sums.y2x += yPos / xPos;
             sums.z2x += zPos / xPos;
             ChargeSums::fill(sums.y, tgSlp, residIn.dy * param::MaxResid / 0x7fff + clusterBiasDy, weightY);
-            ChargeSums::fill(sums.z, tgl * std::sqrt(1. + tgSlp * tgSlp), residIn.dz * param::MaxResid / 0x7fff, weightZ);
+            ChargeSums::fill(sums.z, tgl * std::sqrt(1. + tgSlp * tgSlp), dzRes, weightZ);
             if (!idcMoments.empty() && pkg->hasIDC) {
               auto& moments = idcMoments[voxelIndex][charge];
               IdcMoments::fill(moments.yU, moments.yUU, tgSlp, residIn.dy * param::MaxResid / 0x7fff + clusterBiasDy, weightY, pkg->idcU);
-              IdcMoments::fill(moments.zU, moments.zUU, tgl * std::sqrt(1. + tgSlp * tgSlp), residIn.dz * param::MaxResid / 0x7fff, weightZ, pkg->idcU);
+              IdcMoments::fill(moments.zU, moments.zUU, tgl * std::sqrt(1. + tgSlp * tgSlp), dzRes, weightZ, pkg->idcU);
             }
             if (!edgeMoments.empty() && pkg->hasEdge) {
               // r = (IDC of the side, edge dipole of the low-y and high-y boundary of the sector), centred; no value -> 0 (the mean)
@@ -2228,7 +2283,7 @@ void doFileProcessing(const int iThread,
               const std::array<float, EdgeMoments::NReg> r = {value(sec < 18 ? 0 : 1), value(2 + EdgeTable::boundaryLow(sec)), value(2 + EdgeTable::boundaryHigh(sec))};
               auto& moments = edgeMoments[voxelIndex]; // both charges (the fit sums them anyway); under the voxel's mutex as slopeSums
               EdgeMoments::fill(moments.yR, moments.yRR, tgSlp, residIn.dy * param::MaxResid / 0x7fff + clusterBiasDy, weightY, r);
-              EdgeMoments::fill(moments.zR, moments.zRR, tgl * std::sqrt(1. + tgSlp * tgSlp), residIn.dz * param::MaxResid / 0x7fff, weightZ, r);
+              EdgeMoments::fill(moments.zR, moments.zRR, tgl * std::sqrt(1. + tgSlp * tgSlp), dzRes, weightZ, r);
             }
           }
 
@@ -2566,11 +2621,14 @@ void staticMapCreatorCPM(std::string fileInput = "files.txt",
                                                                 // -> moments of the residual slope sums in r = (IDC of the side, edge dipole of the
                                                                 // sector's two boundaries) (fineSums branches yR, yRR, zR, zRR, both charges summed,
                                                                 // float; see EdgeMoments); ~0.9 kB per voxel in memory, 0.4 kB written. Not together with idcTableFile. Empty (default): off
-                         std::string vetoSectorFile = "")       // time veto of cluster residuals per sector and phi range (see SectorVeto): lines
+                         std::string vetoSectorFile = "",       // time veto of cluster residuals per sector and phi range (see SectorVeto): lines
                                                                 // "<sector> <first ms> <last ms> [<phiLo> <phiHi>]"; a TF inside [first, last] drops the
                                                                 // clusters of that sector in the phi range (deg, global; none = whole sector) before
                                                                 // anything is filled. Short ITS stave dropouts, buildVeto.py (o2_macros
                                                                 // gsi/edgedipole/TASK_SPIKES_1116). Empty (default): off
+                         std::string driftNorm = "")            // "vD0 t00 bA bC": cluster z and residual dz from each file's drift reference onto
+                                                                // the common one minus the window's vD slope (see DriftNorm; vdJointFit.C outMode 3
+                                                                // vdTable.txt). Empty (default): as stored
 {
   LOGP(info, "TrackData::filterFlag {}, UnbinnedResid::rejected {}",
        HasFilterFlagMember<TrackData>::value ? "available" : "NOT available (old O2, cut skipped)",
@@ -2851,6 +2909,14 @@ void staticMapCreatorCPM(std::string fileInput = "files.txt",
     }
     LOGP(info, "time veto per sector and phi range: {} entries from {}, longest {} ms", sectorVeto.entries.size(), vetoSectorFile, sectorVeto.maxLengthMS);
   }
+  DriftNorm driftNormP;
+  if (!driftNorm.empty()) {
+    if (!driftNormP.parse(driftNorm)) {
+      LOGP(fatal, "driftNorm '{}': expected 'vD0 t00 bA bC'", driftNorm);
+    }
+    LOGP(info, "driftNorm: cluster z on vD0 {} cm/us, t00 {} us, minus the window's vD slope A {} C {}", driftNormP.vD0, driftNormP.t00, driftNormP.b[0],
+         driftNormP.b[1]);
+  }
   LOGP(info, "voxResTree from the {}{}", voxelMethod == 1 ? "residual slope method" : "CPM", writeSlopeSums ? ", residual slope sums written (fineSums)" : "");
   if (slopeWeightMode != 0 && slopeWeightMode != 1) {
     LOGP(fatal, "slopeWeightMode {}: 0 (1 / sigma_cluster^2) or 1 (reference covariance + floor)", slopeWeightMode);
@@ -2926,6 +2992,7 @@ void staticMapCreatorCPM(std::string fileInput = "files.txt",
                              std::ref(nTFsWithoutEdge),
                              std::cref(sectorVeto),
                              std::ref(nTFsWithVeto),
+                             std::cref(driftNormP),
                              slopeWeightMode,
                              slopeWeightFloor,
                              slopeWeightCovScale,
@@ -3115,6 +3182,9 @@ void staticMapCreatorCPM(std::string fileInput = "files.txt",
   // same value it was built with, not a separately-configured guess.
   userInfo->Add(new TNamed("maxZ2X", std::to_string(maxZ2XCut).data()));
   userInfo->Add(new TNamed("maxTrackTgl", std::to_string(maxTrackTgl).data()));
+  if (driftNormP.on) {
+    userInfo->Add(new TNamed("driftNorm", driftNorm.data())); // "vD0 t00 bA bC": cluster z on this drift reference (DriftNorm)
+  }
   userInfo->Add(new TNamed("y2xEdge", y2xEdgeDefinition(trackResiduals).data()));
   userInfo->Add(new TNamed("nSlicesPhiZ", std::to_string(nSlices)));
   userInfo->Add(new TNamed("maxTracks", std::to_string(maxTracks)));
@@ -3285,6 +3355,9 @@ void staticMapCreatorCPM(std::string fileInput = "files.txt",
       sumsTree.GetUserInfo()->Add(new TNamed("edgeTableMeans", means.data())); // IDC A, IDC C, v_0..v_35
       sumsTree.GetUserInfo()->Add(new TNamed("edgeTFsWithoutEntry", std::to_string(nTFsWithoutEdge.load()).data()));
       LOGP(info, "edge moments: {} TFs without an edge table entry within {} ms (their clusters enter with r = 0)", nTFsWithoutEdge.load(), edgeTable.maxGapMS);
+    }
+    if (driftNormP.on) {
+      sumsTree.GetUserInfo()->Add(new TNamed("driftNorm", driftNorm.data()));
     }
     if (!sectorVeto.entries.empty()) {
       sumsTree.GetUserInfo()->Add(new TNamed("vetoSectorFile", vetoSectorFile.data()));
