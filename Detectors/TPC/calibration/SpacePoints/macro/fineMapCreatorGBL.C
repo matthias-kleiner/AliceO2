@@ -761,7 +761,7 @@ class TFQueue
 /// one summed residual
 /// default QA of the cluster bias, filled before the edge cut: sums at the sector edge and at the spacer cross by the distance of the track without the cluster, in pads from the pad plane's edge or from y = 0, status 0 and 5
 /// (after the outlier cut), not beside dead pads, z/x < 1. Sign: outward at the edge, away from the centre at the cross. Four blocks, each a flat TH1D (hadd adds the chunks): per sector x half x row group x drift x distance, and
-/// per row group x class x mult group x drift x distance, each cell NStat sums. Row groups: IROC, OROC1, OROC2, OROC3 rows < 146, rows >= 146; drift in 50 cm bins; mult < 30k, 30 - 60k, 60 - 100k, >= 100k; distance in 0.25 pads from 0 to 6.
+/// per row group x class x mult group x drift x distance, each cell NStat sums (+ edgeClassMult: the sum of mult per edge class cell). Row groups: IROC, OROC1, OROC2, OROC3 rows < 146, rows >= 146; drift in 50 cm bins; mult < 30k, 30 - 60k, 60 - 100k, >= 100k; distance in 0.25 pads from 0 to 6.
 struct EdgeQA {
   static constexpr int NSector = 36;
   static constexpr int NHalf = 2;
@@ -778,6 +778,10 @@ struct EdgeQA {
   std::vector<double> edgeClass = std::vector<double>(ClassSize, 0.);
   std::vector<double> centreSector = std::vector<double>(SectorSize, 0.);
   std::vector<double> centreClass = std::vector<double>(ClassSize, 0.);
+  // edgeClassMult (11-22): per edgeClass cell (no stat axis) the sum of the stack occupancy (mult) of its clusters, so the data correction of
+  // the edge table (fitEdgeDelta.py, slope in mult per class) gets each cell's mean mult = sum / entries of edgeClass
+  static constexpr size_t ClassMultSize = ClassSize / NStat;
+  std::vector<double> edgeClassMult = std::vector<double>(ClassMultSize, 0.);
   // centreRowSums (11-19): the one-pass spacer-cross table. Per sector x half (0 = y < 0 of the track without the cluster) x pad row x
   // distance (0.25 pads of the track without the cluster from y = 0, out to 6 pads), all |z/x|, not beside dead pads, after the outlier cut:
   // the unbiased residual as fitted, i.e. before any centre table (which is only subtracted from the summed residuals), signed away from the
@@ -815,6 +819,7 @@ struct EdgeQA {
     std::transform(edgeClass.begin(), edgeClass.end(), other.edgeClass.begin(), edgeClass.begin(), std::plus<double>());
     std::transform(centreSector.begin(), centreSector.end(), other.centreSector.begin(), centreSector.begin(), std::plus<double>());
     std::transform(centreClass.begin(), centreClass.end(), other.centreClass.begin(), centreClass.begin(), std::plus<double>());
+    std::transform(edgeClassMult.begin(), edgeClassMult.end(), other.edgeClassMult.begin(), edgeClassMult.begin(), std::plus<double>());
     if (!centreRow.empty() && other.centreRow.size() == centreRow.size()) {
       std::transform(centreRow.begin(), centreRow.end(), other.centreRow.begin(), centreRow.begin(), std::plus<double>());
     }
@@ -836,6 +841,8 @@ struct EdgeQA {
     write("edgeQA_edgeClass", classLayout, edgeClass);
     write("edgeQA_centreSector", sectorLayout, centreSector);
     write("edgeQA_centreClass", classLayout, centreClass);
+    write("edgeQA_edgeClassMult", "row group, class, mult group, drift, distance: sum of the stack occupancy (mult) of the edge clusters (mean = / entries of edgeQA_edgeClass)",
+          edgeClassMult);
     if (!centreRow.empty()) {
       write("edgeQA_centreRow", "sector, half (0 y < 0 of the track without the cluster), pad row, distance (0.25 pads of the track without the cluster from y = 0), "
                                 "stat: n, sum s r, sum r^2, w, w s r, w r^2 (r = unbiased residual before any centre table [um], s = +1 away from the line); all |z/x|",
@@ -2382,6 +2389,7 @@ void fillEdgeQA(EdgeQA& qa, const Cluster& cluster, const FitContext& context, d
     const int dist = int(dEdge / EdgeQA::DistStep);
     EdgeQA::fill(&qa.edgeSector[EdgeQA::sectorCell(cluster.sector, side < 0. ? 0 : 1, group, drift, dist)], weight, side * 1e4 * residual, side * slope, 1e4 * bias);
     EdgeQA::fill(&qa.edgeClass[EdgeQA::classCell(group, cls, multGroup, drift, dist)], weight, side * 1e4 * residual, side * slope, 1e4 * bias);
+    qa.edgeClassMult[EdgeQA::classCell(group, cls, multGroup, drift, dist) / EdgeQA::NStat] += mult;
   }
   if (atCentre) {
     const double away = padY < 0. ? -1. : 1.;
