@@ -49,6 +49,12 @@
 /// the same rows for all y/x bins: the sector edge's slow rise of the entries with the row does not count); -1 (default): 0.7 with the s / sqrt(entries) errors (errorMode 1: the large
 /// radial distortion empties these rows and biases them, the stand-in errors do not weight them down: without the cut the map follows them
 /// by up to ~3 mm), else 0 (with real errors they hardly pull: <= 0.3 mm in the rows with clusters, the bulk unchanged).
+/// trustFill (11-23, with trustFraction > 0): what the untrusted inner rows get as DS. 0 (default): the fit's continuation (nodes without
+/// data follow the penalties: linear in the rows, which runs away where the first trusted rows sit on the flank of the inner-edge ridge);
+/// 1: the DS of the first trusted row of the same column (sector, y/x bin, z/x bin), times 0.5 + 0.5 cos(pi k / trustFade) for the row
+/// k rows below it (1 at the first trusted row, 0 from trustFade rows below on; trustFade 0: a constant copy). The rule of
+/// mergeCoarseFine.C fineRowTrust / fineRowFill / fineRowFade (11-14) moved into the smoothing, so the voxel map holds the final values and
+/// the FT step applies them as they are; which rows are untrusted comes from the statistics only (trustFraction, trustByRow), no fixed row.
 /// robust > 0: Tukey reweightings of the voxels by their excess chi2.
 /// curvaturePrior (default): the taus are the prior rms of the curvature (um / cm^2) averaged over 1 cm^3: second derivatives from the
 /// bin centres' positions, each term weighted with its voxel's volume, so the prior does not depend on the binning (coarse map, fine
@@ -1621,8 +1627,10 @@ void smoothVoxelMap(std::string inputFile = "voxRes.root",
                     int softEdgeBins = -1,       // >= 0: the edge zone = the first softEdgeBins y/x bins from each edge instead of softEdgePads
                     int softTaperBins = 0,       // y/x factor falling geometrically to 1 over this many bins outside each y/x zone (0: hard step)
                     bool trustByRow = false,     // trustFraction per sector and z/x bin from the whole row's entries (see untrustedRows)
-                    bool softInnerEdge = true)   // false: no softening along the rows at the inner edge of the IROC (rows 0 - softStackRows-1): the
+                    bool softInnerEdge = true,   // false: no softening along the rows at the inner edge of the IROC (rows 0 - softStackRows-1): the
                                                  // rows without data there (radial distortion) follow the first rows with data instead of floating
+                    int trustFill = 0,           // untrusted inner rows: 0 the fit's continuation, 1 the first trusted row's DS (faded, see trustFade)
+                    float trustFade = 0.)        // trustFill 1: cosine fade to 0 over this many rows below the first trusted row (0: constant copy)
 {
   using namespace voxel_smoother;
   std::unique_ptr<TFile> input(TFile::Open(inputFile.data()));
@@ -1905,9 +1913,10 @@ void smoothVoxelMap(std::string inputFile = "voxRes.root",
   }
   const std::string description = fmt::format(
     "penalised node fit (smoothVoxelMap.C): input {}, tau rows / y/x / z/x {} / {} / {} {}, tau0 {} um, trustFraction {}{} "
-    "({} untrusted inner IROC voxels), minEntries {}, errors {}, robust {}{}",
+    "({} untrusted inner IROC voxels{}), minEntries {}, errors {}, robust {}{}",
     source, tauRow, tauY2X, tauZ2X, curvaturePrior ? "um / cm^2 (curvature over 1 cm^3)" : "um (second difference per bin)", tau0, trustFraction,
-    trustByRow && trustFraction > 0.f ? " by row" : "", nUntrusted, minEntries,
+    trustByRow && trustFraction > 0.f ? " by row" : "", nUntrusted,
+    trustFill == 1 && nUntrusted > 0 ? fmt::format(": the first trusted row's DS, faded over {} rows", trustFade) : std::string(), minEntries,
     useSums ? std::string("voxel solve") : (errorMode == 1 ? std::string("s / sqrt(entries)") : (errorMode == 2 ? std::string("from the fineSums voxel solve") : std::string("input"))), robust,
     softFactor != 1.f || softFactorY2X > 0.f ? fmt::format(", soft x {} (stack rows {}, spacer rows +-{}, centre / edge pads {} / {}){}", softFactor, softStackRows, softSpacerRows, softCentrePads, softEdgePads, softFactorY2X > 0.f ? fmt::format(", along y/x x {}", softFactorY2X) : std::string()) + (softEdgeBins >= 0 ? fmt::format(", edge zone {} bins", softEdgeBins) : std::string()) + (softTaperBins > 0 ? fmt::format(", taper {} bins", softTaperBins) : std::string()) + (softInnerEdge ? std::string() : std::string(", inner IROC edge not soft")) : std::string());
   LOGP(info, "{}: {} of {} voxels are data; {}", inputFile, nData, nVoxels, description);
@@ -1976,30 +1985,69 @@ void smoothVoxelMap(std::string inputFile = "voxRes.root",
     const std::string pair(alias);
     tree.SetAlias(pair.substr(0, pair.find(':')).data(), pair.substr(pair.find(':') + 1).data());
   }
+  // DS per voxel first (the untrusted inner rows may take the first trusted row's value, trustFill), then the tree
   for (int sector = 0; sector < NSectors; ++sector) {
     for (int binZ2X = 0; binZ2X < binning->getNZ2XBins(); ++binZ2X) {
       for (int binY2X = 0; binY2X < binning->getNY2XBins(); ++binY2X) {
         for (int binX = 0; binX < binning->getNXBins(); ++binX) {
           const size_t voxel = size_t(sector) * voxelsPerSector + binning->getGlbVoxBin(binX, binY2X, binZ2X);
-          result = results[voxel];
+          auto& out = results[voxel];
           // DS where the transform puts it, at stat: the nodes are the values at the bin centres. The voxels that are no data (empty, below
           // minEntries, untrusted) at their bin centre, DS = their node: a few clusters' mean position in a data-free region is arbitrary
           if (!isData[voxel]) {
-            binning->getVoxelCoordinates(sector, binX, binY2X, binZ2X, result.stat[TrackResiduals::VoxX], result.stat[TrackResiduals::VoxF], result.stat[TrackResiduals::VoxZ]);
+            binning->getVoxelCoordinates(sector, binX, binY2X, binZ2X, out.stat[TrackResiduals::VoxX], out.stat[TrackResiduals::VoxF], out.stat[TrackResiduals::VoxZ]);
           }
           int nodeIndices[4];
           double nodeWeights[4];
-          const double z2xSide = (sector < NSectors / 2 ? 1. : -1.) * result.stat[TrackResiduals::VoxZ];
-          const int nNodes = bilinearNodes(*binning, binX, result.stat[TrackResiduals::VoxF], z2xSide, nodeIndices, nodeWeights);
+          const double z2xSide = (sector < NSectors / 2 ? 1. : -1.) * out.stat[TrackResiduals::VoxZ];
+          const int nNodes = bilinearNodes(*binning, binX, out.stat[TrackResiduals::VoxF], z2xSide, nodeIndices, nodeWeights);
           for (int coordinate = 0; coordinate < 3; ++coordinate) {
             double value = 0.;
             for (int j = 0; j < nNodes; ++j) {
               value += nodeWeights[j] * nodes[3 * (size_t(sector) * voxelsPerSector + nodeIndices[j]) + coordinate];
             }
-            result.DS[coordinate] = value;
+            out.DS[coordinate] = value;
           }
-          result.flags |= TrackResiduals::SmoothDone;
-          result.stat[TrackResiduals::VoxV] = std::max(result.stat[TrackResiduals::VoxV], 1.f);
+          out.flags |= TrackResiduals::SmoothDone;
+          out.stat[TrackResiduals::VoxV] = std::max(out.stat[TrackResiduals::VoxV], 1.f);
+        }
+      }
+    }
+  }
+  if (trustFill == 1 && nUntrusted > 0) {
+    // the untrusted rows are a prefix of each column (rows 0 .. r0 - 1, untrustedRows): copy the first trusted row's DS, faded
+    long nFilled = 0;
+    for (int sector = 0; sector < NSectors; ++sector) {
+      for (int binZ2X = 0; binZ2X < binning->getNZ2XBins(); ++binZ2X) {
+        for (int binY2X = 0; binY2X < binning->getNY2XBins(); ++binY2X) {
+          auto index = [&](int binX) { return size_t(sector) * voxelsPerSector + binning->getGlbVoxBin(binX, binY2X, binZ2X); };
+          int r0 = 0;
+          while (r0 < binning->getNXBins() && untrusted[index(r0)]) {
+            ++r0;
+          }
+          if (r0 == 0 || r0 == binning->getNXBins()) {
+            continue;
+          }
+          const auto& first = results[index(r0)];
+          for (int binX = 0; binX < r0; ++binX) {
+            const int k = r0 - binX;
+            const double weight = trustFade <= 0.f ? 1. : (k >= trustFade ? 0. : 0.5 + 0.5 * std::cos(M_PI * k / trustFade));
+            auto& out = results[index(binX)];
+            for (int coordinate = 0; coordinate < 3; ++coordinate) {
+              out.DS[coordinate] = float(weight * first.DS[coordinate]);
+            }
+            ++nFilled;
+          }
+        }
+      }
+    }
+    LOGP(info, "trustFill: {} untrusted inner-row voxels set to the first trusted row's DS, faded over {} rows", nFilled, trustFade);
+  }
+  for (int sector = 0; sector < NSectors; ++sector) {
+    for (int binZ2X = 0; binZ2X < binning->getNZ2XBins(); ++binZ2X) {
+      for (int binY2X = 0; binY2X < binning->getNY2XBins(); ++binY2X) {
+        for (int binX = 0; binX < binning->getNXBins(); ++binX) {
+          result = results[size_t(sector) * voxelsPerSector + binning->getGlbVoxBin(binX, binY2X, binZ2X)];
           tree.Fill();
         }
       }
