@@ -49,6 +49,10 @@
 /// the same rows for all y/x bins: the sector edge's slow rise of the entries with the row does not count); -1 (default): 0.7 with the s / sqrt(entries) errors (errorMode 1: the large
 /// radial distortion empties these rows and biases them, the stand-in errors do not weight them down: without the cut the map follows them
 /// by up to ~3 mm), else 0 (with real errors they hardly pull: <= 0.3 mm in the rows with clusters, the bulk unchanged).
+/// centreNoDataPads / holeFraction (11-23): more voxels taken out of the fit (noDataVoxels): the spacer-cross zone at the sector centre
+/// (carried by the per-cluster table, not the map) and thin voxels at the borders of dead-pad holes; the smoother continues across them.
+/// holePadFile / holePadMargin (11-23): the thin-voxel test only near the listed readout holes (dead / hot pads, FECs), not at GEM / HV
+/// segments, where a thin voxel carries a real distortion.
 /// trustFill (11-23, with trustFraction > 0): what the untrusted inner rows get as DS. 0 (default): the fit's continuation (nodes without
 /// data follow the penalties: linear in the rows, which runs away where the first trusted rows sit on the flank of the inner-edge ridge);
 /// 1: the DS of the first trusted row of the same column (sector, y/x bin, z/x bin), times 0.5 + 0.5 cos(pi k / trustFade) for the row
@@ -79,6 +83,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -1411,6 +1416,124 @@ std::vector<char> untrustedRows(const TrackResiduals& binning, const std::vector
   return untrusted;
 }
 
+/// the readout holes of holePadFile (11-23): lines "sector row pad" (row 0 - 151, pad = pad number in the row: the fine pass' deadPadFile
+/// format, pad 0 at the -y edge on the A side, at the +y edge on the C side) as y intervals in cm per sector x row, each pad widened by
+/// marginPads pads on both sides
+std::vector<std::vector<std::pair<double, double>>> holePadIntervals(const std::string& fileName, double marginPads)
+{
+  std::vector<std::vector<std::pair<double, double>>> intervals(size_t(NSectors) * NRows);
+  const auto& mapper = o2::tpc::Mapper::instance();
+  std::ifstream in(fileName);
+  if (!in) {
+    LOGP(fatal, "cannot open the hole pad list {}", fileName);
+  }
+  int sector = 0;
+  int row = 0;
+  int pad = 0;
+  long n = 0;
+  while (in >> sector >> row >> pad) {
+    const int nPads = mapper.getNumberOfPadsInRowSector(row);
+    if (sector < 0 || sector >= NSectors || row < 0 || row >= NRows || pad < 0 || pad >= nPads) {
+      LOGP(fatal, "hole pad list {}: sector {} row {} pad {} out of range", fileName, sector, row, pad);
+    }
+    const double padWidth = mapper.getPadRegionInfo(o2::tpc::Mapper::REGION[row]).getPadWidth();
+    const int fromLowEdge = sector < 18 ? pad : nPads - 1 - pad; // pads from the -y edge
+    intervals[size_t(sector) * NRows + row].emplace_back((fromLowEdge - 0.5 * nPads - marginPads) * padWidth,
+                                                         (fromLowEdge + 1 - 0.5 * nPads + marginPads) * padWidth);
+    ++n;
+  }
+  if (n == 0) {
+    LOGP(fatal, "no pads in the hole pad list {}", fileName);
+  }
+  LOGP(info, "{} hole pads from {}: the thin-voxel test only within {} pads of them", n, fileName, marginPads);
+  return intervals;
+}
+
+/// voxels taken out of the fit besides the untrusted inner rows (11-23), so that the smoother continues across them:
+/// - centrePads > 0: the y/x bins reaching within centrePads pads of the sector centre line, every row (the spacer cross, carried by the
+///   per-cluster spacer-cross table instead of the map; same geometric test as the soft centre zone of SoftRegions)
+/// - holeFraction > 0: voxels whose entry density (entries per unit y/x: the refined edge / centre bins are narrower) is below holeFraction x
+///   the median density of the populated y/x neighbours within +-holeHalfWidth bins of the same row and z/x bin (the thin voxels at the
+///   borders of dead-pad holes, whose few clusters are biased)
+/// - holePads (with holeFraction > 0; 11-23): the y intervals of the readout holes per sector x row (holePadIntervals); then the thin-voxel
+///   test is applied only to the voxels whose y range overlaps one of them (thin voxels elsewhere, e.g. beside a dead GEM / HV segment, carry
+///   a real distortion and stay in the fit); nullptr: every voxel is tested
+std::vector<char> noDataVoxels(const TrackResiduals& binning, const std::vector<TrackResiduals::VoxRes>& results, double centrePads,
+                               double holeFraction, int holeHalfWidth, long& nCentre, long& nHole,
+                               const std::vector<std::vector<std::pair<double, double>>>* holePads, long& nNearHole)
+{
+  std::vector<char> noData(results.size(), 0);
+  nCentre = 0;
+  nHole = 0;
+  nNearHole = 0;
+  if (centrePads <= 0. && holeFraction <= 0.) {
+    return noData;
+  }
+  const auto& mapper = o2::tpc::Mapper::instance();
+  const int nBinsX = binning.getNXBins();
+  const int nBinsY2X = binning.getNY2XBins();
+  const int nBinsZ2X = binning.getNZ2XBins();
+  const size_t voxelsPerSector = binning.getNVoxelsPerSector();
+  for (int sector = 0; sector < NSectors; ++sector) {
+    for (int row = 0; row < nBinsX; ++row) {
+      // the y/x bins near a readout hole (all bins without a hole list)
+      std::vector<char> nearHole(nBinsY2X, holePads ? 0 : 1);
+      if (holePads) {
+        const double x = binning.getX(row);
+        for (const auto& [low, high] : (*holePads)[size_t(sector) * NRows + row]) {
+          for (int bin = 0; bin < nBinsY2X; ++bin) {
+            const double halfWidth = 0.5 / binning.getDY2XI(row, bin);
+            nearHole[bin] |= x * (binning.getY2X(row, bin) - halfWidth) < high && x * (binning.getY2X(row, bin) + halfWidth) > low;
+          }
+        }
+      }
+      std::vector<char> centre(nBinsY2X, 0);
+      if (centrePads > 0.) {
+        const double padWidth = mapper.getPadRegionInfo(o2::tpc::Mapper::REGION[row]).getPadWidth();
+        const double x = binning.getX(row);
+        for (int bin = 0; bin < nBinsY2X; ++bin) {
+          const double halfWidth = 0.5 / binning.getDY2XI(row, bin);
+          const double low = x * (binning.getY2X(row, bin) - halfWidth);
+          const double high = x * (binning.getY2X(row, bin) + halfWidth);
+          centre[bin] = low < centrePads * padWidth && high > -centrePads * padWidth;
+        }
+      }
+      for (int binZ2X = 0; binZ2X < nBinsZ2X; ++binZ2X) {
+        auto index = [&](int bin) { return size_t(sector) * voxelsPerSector + binning.getGlbVoxBin(row, bin, binZ2X); };
+        for (int bin = 0; bin < nBinsY2X; ++bin) {
+          const size_t voxel = index(bin);
+          if (centre[bin]) {
+            noData[voxel] = 1;
+            ++nCentre;
+            continue;
+          }
+          const double entries = results[voxel].stat[TrackResiduals::VoxV];
+          auto density = [&](int b) { return results[index(b)].stat[TrackResiduals::VoxV] * binning.getDY2XI(row, b); };
+          if (holeFraction <= 0. || entries <= 0. || !nearHole[bin]) {
+            continue;
+          }
+          nNearHole += holePads != nullptr;
+          std::vector<double> neighbours;
+          for (int other = std::max(0, bin - holeHalfWidth); other <= std::min(nBinsY2X - 1, bin + holeHalfWidth); ++other) {
+            if (other != bin && results[index(other)].stat[TrackResiduals::VoxV] > 1.) {
+              neighbours.push_back(density(other));
+            }
+          }
+          if (neighbours.size() < 2) {
+            continue;
+          }
+          std::nth_element(neighbours.begin(), neighbours.begin() + neighbours.size() / 2, neighbours.end());
+          if (density(bin) < holeFraction * neighbours[neighbours.size() / 2]) {
+            noData[voxel] = 1;
+            ++nHole;
+          }
+        }
+      }
+    }
+  }
+  return noData;
+}
+
 /// local softening of the prior where the distortions are steep by construction (the GEM frames): every stencil touching a soft pad row
 /// (along the rows) or a soft y/x bin (along y/x) gets tau x factor. Soft rows: the first / last stackRows rows of each stack and the
 /// rows within spacerRows of a row below the spacer cross (Mapper::isBelowSpacerCross); soft y/x bins: those reaching within centrePads
@@ -1630,7 +1753,12 @@ void smoothVoxelMap(std::string inputFile = "voxRes.root",
                     bool softInnerEdge = true,   // false: no softening along the rows at the inner edge of the IROC (rows 0 - softStackRows-1): the
                                                  // rows without data there (radial distortion) follow the first rows with data instead of floating
                     int trustFill = 0,           // untrusted inner rows: 0 the fit's continuation, 1 the first trusted row's DS (faded, see trustFade)
-                    float trustFade = 0.)        // trustFill 1: cosine fade to 0 over this many rows below the first trusted row (0: constant copy)
+                    float trustFade = 0.,        // trustFill 1: cosine fade to 0 over this many rows below the first trusted row (0: constant copy)
+                    float centreNoDataPads = 0., // > 0: y/x bins within this many pads of the sector centre are no data (spacer cross in the table; 11-23)
+                    float holeFraction = 0.,     // > 0: voxels below this fraction of their +-3 y/x neighbours' median entry density are no data (11-23)
+                    std::string holePadFile = "", // with holeFraction: the readout holes ("sector row pad", as deadPadFile of the fine pass): the thin-voxel
+                                                  // test only for voxels within holePadMargin pads of them; empty: every voxel (11-23)
+                    float holePadMargin = 3.)    // pads around each listed pad
 {
   using namespace voxel_smoother;
   std::unique_ptr<TFile> input(TFile::Open(inputFile.data()));
@@ -1834,6 +1962,18 @@ void smoothVoxelMap(std::string inputFile = "voxRes.root",
   }
   long nUntrusted = 0;
   const auto untrusted = untrustedRows(*binning, results, trustFraction, nUntrusted, trustByRow);
+  long nCentreNoData = 0;
+  long nHoleNoData = 0;
+  long nNearHole = 0;
+  std::vector<std::vector<std::pair<double, double>>> holePads;
+  if (holeFraction > 0.f && !holePadFile.empty()) {
+    holePads = holePadIntervals(holePadFile, holePadMargin);
+  }
+  const auto noData = noDataVoxels(*binning, results, centreNoDataPads, holeFraction, 3, nCentreNoData, nHoleNoData, holePads.empty() ? nullptr : &holePads, nNearHole);
+  if (centreNoDataPads > 0.f || holeFraction > 0.f) {
+    LOGP(info, "No data besides the inner rows: {} voxels within {} pads of the sector centre, {} thin voxels below {} of their y/x neighbours' median entries{}",
+         nCentreNoData, centreNoDataPads, nHoleNoData, holeFraction, holePads.empty() ? std::string("") : fmt::format(" (tested: the {} populated voxels near the hole pads)", nNearHole));
+  }
   std::array<double, 2> medianScale{1., 1.}; // y, z channel
   if (useSums) {
     std::array<std::vector<double>, 2> scales;
@@ -1855,7 +1995,7 @@ void smoothVoxelMap(std::string inputFile = "voxRes.root",
   std::vector<bool> isData(nVoxels, false);
   long nData = 0;
   for (size_t voxel = 0; voxel < nVoxels; ++voxel) {
-    if (untrusted[voxel]) {
+    if (untrusted[voxel] || noData[voxel]) {
       continue;
     }
     const auto& result = results[voxel];
