@@ -2071,6 +2071,7 @@ struct FitContext {
   SShapeSums* sShapeSums = nullptr;                                           ///< the S-shape sums (with padSums, filled under the sums mutex)
   const PadTable* padTable = nullptr;                                         ///< per-cluster pad table, nullptr: off
   const SShapeTable* sShapeTable = nullptr;                                   ///< common data S-shape per cluster (bulk), nullptr: off
+  std::vector<double> rowShiftX;                                              ///< (11-24) rowShiftFile: radial shift [cm] per side x pad row (2 x 152), empty: off
   DeadPads deadPads;                                                          ///< deadPadFile: clusters beside dead pads out
   bool lastRowsInFit = false;                                                 ///< the last EdgeRows rows keep their weight in the fit (with edgeFitPads)
   bool driftNorm = false;                                                     ///< FINE_DRIFT_NORM: cluster z on one drift reference minus the window's vD slope
@@ -2533,6 +2534,11 @@ void processTrack(const TFTask& task, size_t trackIndex, const FitContext& conte
         cluster.z -= context.padTable->dz(cluster.sector, cluster.row, padCoordinate, driftLength);
       }
       cluster.y -= cluster.padTableDy;
+    }
+    // (11-24) rowShiftFile: the readout row artifacts (GEM HV-segment gaps, spacer-cross arm) as a radial shift of the cluster: x -= dx(side, row);
+    // xNominal (the voxel binning with measuredFrameBins, the edge / dead-pad geometry) stays the row's x
+    if (!context.rowShiftX.empty()) {
+      cluster.x -= context.rowShiftX[(cluster.sector < 18 ? 0 : 1) * NRows + cluster.row];
     }
     cluster.padY = cluster.y;
     // test injectEdge: the known edge distortion on top of the measured cluster (after padY, so that the edge cut, the table and the voxel stay
@@ -3411,7 +3417,10 @@ void fineMapCreatorGBL(std::string fileInput = "files.txt",                     
                                                                                                      // staticMapCreatorCPM.C (see EdgeMoments; ~0.9 kB per voxel in memory); empty: off
                        std::string edgeShapeR = "",                                                  // (11-20, with edgeTableFile) the coarse edge term applied to the clusters after the base
                        std::string edgeShapeL = "",                                                  // correction: edge-shape maps of the high-y / low-y boundary (see EdgeTerm); empty: off
-                       float edgeScaleUM = 100.f)                                                    // the shapes' unit: cm per this many um of the dipole
+                       float edgeScaleUM = 100.f,                                                    // the shapes' unit: cm per this many um of the dipole
+                       std::string rowShiftFile = "")                                               // (11-24) radial shift per side and pad row of the readout row artifacts (GEM HV-segment
+                                                                                                     // gaps, spacer-cross arm; lines "side row dx_um", side 0 A / 1 C; o2_macros
+                                                                                                     // gsi/fromscratch/rowShiftTable.C): cluster x -= dx before the base correction; empty: off
 {
   using namespace fine_map;
   const auto startTime = std::chrono::steady_clock::now();
@@ -3757,6 +3766,29 @@ void fineMapCreatorGBL(std::string fileInput = "files.txt",                     
     LOGP(info, "S-shape table from {} applied in the bulk: {} groups x {} classes x {} drift bins of {} cm x {} slope bins x {} phase bins{}", sShapeTableFile,
          sShapeTable.nGroup, sShapeTable.nClass, sShapeTable.nDrift, sShapeTable.driftStep, sShapeTable.nSlope, sShapeTable.nPhase,
          sShapeTable.splitCentre ? ", not interpolated across the pad centre" : "");
+  }
+  if (!rowShiftFile.empty()) {
+    context.rowShiftX.assign(2 * NRows, 0.);
+    std::ifstream in(rowShiftFile);
+    int nLines = 0;
+    double maxShift = 0.;
+    for (std::string line; std::getline(in, line);) {
+      if (line.empty() || line[0] == '#') {
+        continue;
+      }
+      std::istringstream f(line);
+      int side = -1, row = -1;
+      double dxUM = 0.;
+      if (f >> side >> row >> dxUM && side >= 0 && side < 2 && row >= 0 && row < NRows) {
+        context.rowShiftX[side * NRows + row] = dxUM * 1e-4;
+        maxShift = std::max(maxShift, std::abs(dxUM));
+        ++nLines;
+      }
+    }
+    if (nLines == 0) {
+      LOGP(fatal, "rowShiftFile {}: no lines \"side row dx_um\"", rowShiftFile);
+    }
+    LOGP(info, "Row shift from {}: {} side x row entries (largest {:.0f} um), cluster x -= dx", rowShiftFile, nLines, maxShift);
   }
   // (11-20) sector-edge fluctuations: the regressor table, the per-voxel edge moments, optionally the coarse edge term on the clusters
   EdgeTable edgeTable;
