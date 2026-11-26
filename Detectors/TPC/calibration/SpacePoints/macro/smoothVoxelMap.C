@@ -64,6 +64,9 @@
 /// bin centres' positions, each term weighted with its voxel's volume, so the prior does not depend on the binning (coarse map, fine
 /// pass, refined bins) nor on the radius (the y/x and z/x bins grow with x); false: the taus are the second difference per bin (um).
 ///
+/// Input: one file, or "@<list>" = the files named in <list> (11-26: the chunks of a split stage 3 without their hadd; fineSums and
+/// OrbitLumiInfo chained over all of them in the list's order, user info and other trees from the first; the same map as from the hadd).
+///
 /// Output: voxResTree with every voxel of the grid, DS = the nodes interpolated bilinearly to the voxel's position stat for the voxels that
 /// are data, the voxel's node and stat = the bin centre for the others, SmoothDone, entries at least 1 (TPCFastSpaceChargeCorrectionHelper
 /// takes voxels with entries as the map's points); D, E: the input's (voxResTree; with errorMode 1 the E used) or the voxel solve
@@ -94,6 +97,7 @@
 #ifndef SMOOTHVOXELMAP_SOLVER_ONLY // the solver alone (solveSector and its algebra) compiles without ROOT and O2
 #include <fmt/format.h>
 
+#include "TChain.h"
 #include "TFile.h"
 #include "TKey.h"
 #include "TLeaf.h"
@@ -1084,9 +1088,8 @@ void meanAndMedian(std::vector<float>& values, float& mean, float& median)
 /// (idcScalerASel / CSel, one per timeMSsel: staticMapCreatorCPM.C and fineMapCreatorGBL.C, joined there in time order) when every entry
 /// has them, else from the CCDB at timeMSsel (all entries, sorted: the CCDB cache hits while consecutive TFs share a validity window);
 /// false without TFs or valid scalers
-bool joinIDC(TFile& input, float& meanIDC, float& medianIDC)
+bool joinIDC(TTree* orbitLumiTree, float& meanIDC, float& medianIDC)
 {
-  auto* orbitLumiTree = input.Get<TTree>("OrbitLumiInfo");
   std::vector<long>* times = nullptr;
   if (!orbitLumiTree || orbitLumiTree->GetEntries() == 0 || orbitLumiTree->SetBranchAddress("timeMSsel", &times) < 0) {
     LOGP(warning, "IDC join: no OrbitLumiInfo with timeMSsel in the input");
@@ -1155,9 +1158,8 @@ bool joinIDC(TFile& input, float& meanIDC, float& medianIDC)
 /// the CTP join, for an input whose user info has no meanCTP (the fine pass's fineSums carry only the binning): over all entries of
 /// OrbitLumiInfo (an hadd of chunks has one per chunk), meanCTP = the entries' meanCTP (with the writer's PbPb factor) weighted by their
 /// number of TFs, medianCTP = the median of all ctpLumiSel (no factor, as the writers); false without OrbitLumiInfo / CTP values
-bool joinCTP(TFile& input, float& meanCTP, float& medianCTP)
+bool joinCTP(TTree* orbitLumiTree, float& meanCTP, float& medianCTP)
 {
-  auto* orbitLumiTree = input.Get<TTree>("OrbitLumiInfo");
   std::vector<float>* ctp = nullptr;
   if (!orbitLumiTree || orbitLumiTree->GetEntries() == 0 || !orbitLumiTree->GetLeaf("meanCTP") || orbitLumiTree->SetBranchAddress("ctpLumiSel", &ctp) < 0) {
     LOGP(warning, "CTP join: no OrbitLumiInfo with meanCTP and ctpLumiSel in the input");
@@ -1761,13 +1763,53 @@ void smoothVoxelMap(std::string inputFile = "voxRes.root",
                     float holePadMargin = 3.)    // pads around each listed pad
 {
   using namespace voxel_smoother;
-  std::unique_ptr<TFile> input(TFile::Open(inputFile.data()));
+  // inputFile "@<list>" (11-26): the files named in <list> (one per line), e.g. the chunks of a split stage 3 instead of their hadd: fineSums
+  // and OrbitLumiInfo are read as chains over all of them (in the list's order), the user info and the other trees from the first one
+  std::vector<std::string> inputFiles;
+  if (!inputFile.empty() && inputFile[0] == '@') {
+    std::ifstream list(inputFile.substr(1));
+    std::string line;
+    while (std::getline(list, line)) {
+      if (!line.empty()) {
+        inputFiles.push_back(line);
+      }
+    }
+    if (inputFiles.empty()) {
+      LOGP(error, "{}: no input files", inputFile);
+      return;
+    }
+  } else {
+    inputFiles.push_back(inputFile);
+  }
+  std::unique_ptr<TFile> input(TFile::Open(inputFiles.front().data()));
   if (!input || input->IsZombie()) {
-    LOGP(error, "Cannot open {}", inputFile);
+    LOGP(error, "Cannot open {}", inputFiles.front());
     return;
   }
   auto* voxResTree = input->Get<TTree>("voxResTree");
   auto* sumsTree = input->Get<TTree>("fineSums");
+  auto* orbitLumiTree = input->Get<TTree>("OrbitLumiInfo");
+  std::unique_ptr<TChain> sumsChain;
+  std::unique_ptr<TChain> orbitLumiChain;
+  if (inputFiles.size() > 1) {
+    if (voxResTree || !sumsTree || (source != "auto" && source != "fineSums")) {
+      LOGP(error, "{}: a list input must be fineSums files without a voxResTree (stage-3 chunks)", inputFile);
+      return;
+    }
+    sumsChain = std::make_unique<TChain>("fineSums");
+    orbitLumiChain = std::make_unique<TChain>("OrbitLumiInfo");
+    for (const auto& file : inputFiles) {
+      if (sumsChain->Add(file.data()) != 1) {
+        LOGP(error, "{}: cannot add {} to the fineSums chain", inputFile, file);
+        return;
+      }
+      orbitLumiChain->Add(file.data());
+    }
+    LOGP(info, "{}: {} files, fineSums {} rows, OrbitLumiInfo {} entries", inputFile, inputFiles.size(), sumsChain->GetEntries(), orbitLumiChain->GetEntries());
+    orbitLumiTree = orbitLumiChain.get();
+  }
+  // the per-voxel rows: the chain of a list input, else the file's tree (the user info always from the first file's tree)
+  TTree* sumsRows = sumsChain ? static_cast<TTree*>(sumsChain.get()) : sumsTree;
   if (source == "auto") {
     source = voxResTree ? "voxResTree" : "fineSums";
   }
@@ -1832,13 +1874,13 @@ void smoothVoxelMap(std::string inputFile = "voxRes.root",
     float position[2][3] = {};
     float channelY[2][ChargeSums::NSums] = {};
     float channelZ[2][ChargeSums::NSums] = {};
-    sumsTree->SetBranchAddress("voxel", &voxelIndex);
-    sumsTree->SetBranchAddress("entries", entries);
-    sumsTree->SetBranchAddress("position", position);
-    sumsTree->SetBranchAddress("y", channelY);
-    sumsTree->SetBranchAddress("z", channelZ);
-    for (long entry = 0; entry < sumsTree->GetEntries(); ++entry) {
-      sumsTree->GetEntry(entry);
+    sumsRows->SetBranchAddress("voxel", &voxelIndex);
+    sumsRows->SetBranchAddress("entries", entries);
+    sumsRows->SetBranchAddress("position", position);
+    sumsRows->SetBranchAddress("y", channelY);
+    sumsRows->SetBranchAddress("z", channelZ);
+    for (long entry = 0; entry < sumsRows->GetEntries(); ++entry) {
+      sumsRows->GetEntry(entry);
       if (voxelIndex < 0 || size_t(voxelIndex) >= nVoxels) {
         LOGP(error, "{}: fineSums voxel {} outside the grid", inputFile, voxelIndex);
         return false;
@@ -1856,7 +1898,7 @@ void smoothVoxelMap(std::string inputFile = "voxRes.root",
         }
       }
     }
-    sumsTree->ResetBranchAddresses();
+    sumsRows->ResetBranchAddresses();
     return true;
   };
   if (useSums) {
@@ -2067,7 +2109,7 @@ void smoothVoxelMap(std::string inputFile = "voxRes.root",
   const bool hasIDC = storedMeanIDC && std::atof(storedMeanIDC->GetTitle()) > 0.;
   float meanIDC = 0.f;
   float medianIDC = 0.f;
-  const bool joinedIDC = (joinIDCs > 0 || (joinIDCs < 0 && !hasIDC)) && joinIDC(*input, meanIDC, medianIDC);
+  const bool joinedIDC = (joinIDCs > 0 || (joinIDCs < 0 && !hasIDC)) && joinIDC(orbitLumiTree, meanIDC, medianIDC);
   if (!joinedIDC && !hasIDC) {
     LOGP(warning, "No meanIDC in the input and none joined: the output's meanIDC / medianIDC stay as in the input");
   }
@@ -2075,7 +2117,7 @@ void smoothVoxelMap(std::string inputFile = "voxRes.root",
   // has no meanCTP in its user info
   float meanCTP = 0.f;
   float medianCTP = 0.f;
-  const bool joinedCTP = !treeWithInfo->GetUserInfo()->FindObject("meanCTP") && joinCTP(*input, meanCTP, medianCTP);
+  const bool joinedCTP = !treeWithInfo->GetUserInfo()->FindObject("meanCTP") && joinCTP(orbitLumiTree, meanCTP, medianCTP);
 
   std::vector<double> nodes;
   SoftRegions soft;
@@ -2234,7 +2276,9 @@ void smoothVoxelMap(std::string inputFile = "voxRes.root",
     const std::string name = object->GetName();
     if (object->InheritsFrom(TTree::Class()) && name != "voxResTree" && name != "fineSums") {
       output.cd();
-      static_cast<TTree*>(object)->CloneTree(-1, "fast")->Write();
+      // a list input: OrbitLumiInfo of all files (as their hadd)
+      auto* tree = name == "OrbitLumiInfo" && orbitLumiChain ? static_cast<TTree*>(orbitLumiChain.get()) : static_cast<TTree*>(object);
+      tree->CloneTree(-1, "fast")->Write();
     }
   }
   LOGP(info, "{} written: {} voxels, DS = the smoothed map at the voxels' positions", outputFile, nVoxels);
