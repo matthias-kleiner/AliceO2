@@ -244,6 +244,12 @@ constexpr double GapStep = 5.;                         ///< [cm] scatterers in t
 constexpr long IdealGeometryTimeStamp = 1704063600000; ///< GLO/Config/Geometry of MC (the ideal geometry)
 constexpr double KinkTailPull = 3.;                    ///< a kink before the TPC beyond this pull gets its scattering variance x (pull / KinkTailPull)^2
 constexpr double MaxKinkInflation = 1e4;               ///< at most
+// fit tests (11-26, env read in the main function; defaults = the fit as before): FINE_KINK_INNER=<n> refits (same reference, same
+// Jacobians) inside a pass while the kink inflation changes, FINE_CONV_SCALE=<f> factor on the convergence thresholds, FINE_TRACK_DUMP=<n>
+// every n-th track's fit to <output stem>.trackDump.root (track by track comparisons of fit variants)
+int gKinkInner = 0;
+double gConvScale = 1.;
+int gTrackDumpEvery = 0;
 // smoothing
 constexpr double SmoothTukey = 4.685;        ///< Tukey's bisquare constant of the robust reweighting
 constexpr double SmoothCGTolerance = 1e-8;   ///< relative residual norm of the conjugate gradients
@@ -1584,6 +1590,8 @@ struct FitResult {
   std::unique_ptr<gbl::GblTrajectory> trajectory;
   double qOverPt = 0.;
   int passes = 0;
+  double chi2 = 0.; ///< of the last pass's fit
+  int ndf = 0;
   std::vector<float> kinkInflation; ///< per active point: the tail inflation of its scattering variance (1: none)
 };
 
@@ -1835,57 +1843,48 @@ bool fitTrack(std::vector<Cluster>& clusters, TrackParD seed, FitResult& result,
       const size_t scatterer = nInner + (Every == 1 ? step : std::clamp<size_t>(((step - 1) / Every) * Every + (Every + 1) / 2, 1, nTPC > 2 ? nTPC - 2 : 1));
       scattererXOverX0[scatterer] += stepXOverX0[point];
     }
-    std::vector<gbl::GblPoint> points;
-    points.reserve(nPoints);
-    for (size_t point = 0; point < nPoints; ++point) {
-      const auto& cluster = clusters[result.active[point]];
-      Eigen::Matrix<double, 5, 5> jacobian = Eigen::Matrix<double, 5, 5>::Identity();
-      if (point > 0 && !stepJacobian(leaving[point - 1], reference[point].getAlpha(), reference[point].getX(),
-                                     0.5 * (localBz(leaving[point - 1]) + localBz(reference[point])), jacobian)) {
+    // the Jacobians of this pass's reference (kept for the refits of FINE_KINK_INNER)
+    std::vector<Eigen::Matrix<double, 5, 5>> jacobians(nPoints, Eigen::Matrix<double, 5, 5>::Identity());
+    for (size_t point = 1; point < nPoints; ++point) {
+      if (!stepJacobian(leaving[point - 1], reference[point].getAlpha(), reference[point].getX(),
+                        0.5 * (localBz(leaving[point - 1]) + localBz(reference[point])), jacobians[point])) {
         return false;
       }
-      gbl::GblPoint gblPoint(jacobian);
-      if (cluster.type != Cluster::Material) {
-        const double scale = cluster.removed ? RemovedSigmaScale : (cluster.excluded ? ExcludedSigmaScale : 1.);
-        gblPoint.addMeasurement(Eigen::Vector2d(cluster.y - reference[point].getY(), cluster.z - reference[point].getZ()),
-                                Eigen::Vector2d(1. / std::pow(cluster.sigmaY * scale, 2), 1. / std::pow(cluster.sigmaZ * scale, 2)));
-      }
-      // a kinked point before the TPC keeps its scatterer (residual = minus the reference's kink) even without material in its steps
-      const bool kinked = kinkedReference && point < nInner;
-      const double theta2 = theta0 * theta0 * (kinked ? std::max(scattererXOverX0[point], 1e-9) : scattererXOverX0[point]);
-      if (point > 0 && point + 1 < nPoints && theta2 > 0.) {
-        const double snp = reference[point].getSnp();
-        const double secLambda2 = 1. + reference[point].getTgl() * reference[point].getTgl();
-        const auto& kink = kinks[result.active[point]];
-        const double inflatedTheta2 = theta2 * (point < nInner ? kinkInflation[result.active[point]] : 1.);
-        gblPoint.addScatterer(kinked ? Eigen::Vector2d(-kink[0], -kink[1]) : Eigen::Vector2d::Zero(),
-                              Eigen::Vector2d(1. / (inflatedTheta2 * (1. - snp * snp) * secLambda2), 1. / (inflatedTheta2 * secLambda2 * secLambda2)));
-      }
-      points.push_back(gblPoint);
     }
-    result.trajectory = std::make_unique<gbl::GblTrajectory>(points, true);
     double chi2 = 0.;
     int ndf = 0;
     double lostWeight = 0.;
-    if (!result.trajectory->isValid() || result.trajectory->fit(chi2, ndf, lostWeight) != 0) {
-      return false;
-    }
-    // outliers: residuals to this pass's fit beyond OutlierSigma of the error in the fit (dropped at the start of the next pass)
-    result.outlier.assign(nPoints, 0);
-    bool newOutliers = false;
-    if (pass + 1 >= FirstOutlierPass) {
+    // the GBL trajectory of this pass's reference with the current kink inflation, fitted
+    auto buildAndFit = [&]() {
+      std::vector<gbl::GblPoint> points;
+      points.reserve(nPoints);
       for (size_t point = 0; point < nPoints; ++point) {
-        unsigned int numData = 0;
-        result.trajectory->getMeasResults(point + 1, numData, residuals, measurementErrors);
-        result.outlier[point] = numData >= 2 && (std::abs(residuals(0)) > OutlierSigma * measurementErrors(0) ||
-                                                 std::abs(residuals(1)) > OutlierSigma * measurementErrors(1));
-        flagged[result.active[point]] = result.outlier[point];
-        newOutliers |= result.outlier[point] != 0;
+        const auto& cluster = clusters[result.active[point]];
+        gbl::GblPoint gblPoint(jacobians[point]);
+        if (cluster.type != Cluster::Material) {
+          const double scale = cluster.removed ? RemovedSigmaScale : (cluster.excluded ? ExcludedSigmaScale : 1.);
+          gblPoint.addMeasurement(Eigen::Vector2d(cluster.y - reference[point].getY(), cluster.z - reference[point].getZ()),
+                                  Eigen::Vector2d(1. / std::pow(cluster.sigmaY * scale, 2), 1. / std::pow(cluster.sigmaZ * scale, 2)));
+        }
+        // a kinked point before the TPC keeps its scatterer (residual = minus the reference's kink) even without material in its steps
+        const bool kinked = kinkedReference && point < nInner;
+        const double theta2 = theta0 * theta0 * (kinked ? std::max(scattererXOverX0[point], 1e-9) : scattererXOverX0[point]);
+        if (point > 0 && point + 1 < nPoints && theta2 > 0.) {
+          const double snp = reference[point].getSnp();
+          const double secLambda2 = 1. + reference[point].getTgl() * reference[point].getTgl();
+          const auto& kink = kinks[result.active[point]];
+          const double inflatedTheta2 = theta2 * (point < nInner ? kinkInflation[result.active[point]] : 1.);
+          gblPoint.addScatterer(kinked ? Eigen::Vector2d(-kink[0], -kink[1]) : Eigen::Vector2d::Zero(),
+                                Eigen::Vector2d(1. / (inflatedTheta2 * (1. - snp * snp) * secLambda2), 1. / (inflatedTheta2 * secLambda2 * secLambda2)));
+        }
+        points.push_back(gblPoint);
       }
-    }
-    // tail kinks before the TPC: variance x (pull / KinkTailPull)^2 for the next pass
-    bool newInflation = false;
-    if (pass + 1 >= FirstOutlierPass) {
+      result.trajectory = std::make_unique<gbl::GblTrajectory>(points, true);
+      return result.trajectory->isValid() && result.trajectory->fit(chi2, ndf, lostWeight) == 0;
+    };
+    // tail kinks before the TPC: variance x (pull / KinkTailPull)^2 (true: an inflation changed)
+    auto updateInflation = [&]() {
+      bool changed = false;
       for (size_t point = 1; point < nInner && point + 1 < nPoints; ++point) {
         unsigned int numData = 0;
         if (result.trajectory->getScatResults(point + 1, numData, kinkResiduals, kinkPriors, kinkErrors, kinkDownWeights) != 0 || numData < 2) {
@@ -1900,8 +1899,35 @@ bool fitTrack(std::vector<Cluster>& clusters, TrackParD seed, FitResult& result,
         auto& inflation = kinkInflation[result.active[point]];
         if (pull > KinkTailPull && inflation < MaxKinkInflation) {
           inflation = std::min(MaxKinkInflation, inflation * (pull / KinkTailPull) * (pull / KinkTailPull));
-          newInflation = true;
+          changed = true;
         }
+      }
+      return changed;
+    };
+    if (!buildAndFit()) {
+      return false;
+    }
+    // the kink inflation for the next pass; FINE_KINK_INNER: refitted here (same reference) until it no longer changes (at most n refits)
+    bool newInflation = pass + 1 >= FirstOutlierPass && updateInflation();
+    for (int inner = 0; newInflation && inner < gKinkInner; ++inner) {
+      if (!buildAndFit()) {
+        return false;
+      }
+      newInflation = updateInflation();
+    }
+    result.chi2 = chi2;
+    result.ndf = ndf;
+    // outliers: residuals to this pass's fit beyond OutlierSigma of the error in the fit (dropped at the start of the next pass)
+    result.outlier.assign(nPoints, 0);
+    bool newOutliers = false;
+    if (pass + 1 >= FirstOutlierPass) {
+      for (size_t point = 0; point < nPoints; ++point) {
+        unsigned int numData = 0;
+        result.trajectory->getMeasResults(point + 1, numData, residuals, measurementErrors);
+        result.outlier[point] = numData >= 2 && (std::abs(residuals(0)) > OutlierSigma * measurementErrors(0) ||
+                                                 std::abs(residuals(1)) > OutlierSigma * measurementErrors(1));
+        flagged[result.active[point]] = result.outlier[point];
+        newOutliers |= result.outlier[point] != 0;
       }
     }
     // edgeBiasInFit: the clusters' edge correction at this pass's unbiased track position, for the next pass
@@ -1988,8 +2014,10 @@ bool fitTrack(std::vector<Cluster>& clusters, TrackParD seed, FitResult& result,
     result.passes = pass + 1;
     // converged: from the first outlier pass on, no new outlier or inflated kink and GBL's correction at the first point negligible (1 um
     // in y / z, 1e-6 in snp / tgl, 1e-4 of q/p): the reference is the fit, further passes change nothing
-    if (pass >= FirstOutlierPass && !newOutliers && !newInflation && !newEdgeShift && std::abs(corrections(3)) < 1e-4 && std::abs(corrections(4)) < 1e-4 &&
-        std::abs(corrections(1)) < 1e-6 && std::abs(corrections(2)) < 1e-6 && std::abs(corrections(0)) < 1e-4 * std::abs(parameters[0]) && kinkUpdate < 1e-6) {
+    // (FINE_CONV_SCALE: all four thresholds x gConvScale)
+    if (pass >= FirstOutlierPass && !newOutliers && !newInflation && !newEdgeShift && std::abs(corrections(3)) < 1e-4 * gConvScale &&
+        std::abs(corrections(4)) < 1e-4 * gConvScale && std::abs(corrections(1)) < 1e-6 * gConvScale && std::abs(corrections(2)) < 1e-6 * gConvScale &&
+        std::abs(corrections(0)) < 1e-4 * gConvScale * std::abs(parameters[0]) && kinkUpdate < 1e-6 * gConvScale) {
       break;
     }
   }
@@ -2401,6 +2429,23 @@ void fillEdgeQA(EdgeQA& qa, const Cluster& cluster, const FitContext& context, d
 }
 
 /// fit one track of a TF and append the contributions of its clusters
+/// FINE_TRACK_DUMP (11-26): one fitted track (every n-th by its index in the TF) for track by track comparisons of fit variants
+struct TrackDumpRecord {
+  int file = 0;
+  long entry = 0;    ///< TF entry in the file
+  int track = 0;     ///< index in the TF
+  int passes = 0;
+  int nActive = 0;   ///< points in the last pass's fit
+  int nOutliers = 0; ///< of the last pass
+  float chi2 = 0.f;
+  int ndf = 0;
+  float q2pt = 0.f;                    ///< fitted, at the first point
+  float first[5] = {};                 ///< x, y, z, snp, tgl at the first TPC point (fitted)
+  float last[5] = {};                  ///< the same at the last point
+};
+std::mutex gTrackDumpMutex;
+std::vector<TrackDumpRecord> gTrackDump;
+
 void processTrack(const TFTask& task, size_t trackIndex, const FitContext& context, std::array<long, NCounters>& counters,
                   std::vector<Cluster>& clusters, std::vector<Contribution>& batch, EdgeQA* edgeQA)
 {
@@ -2617,6 +2662,44 @@ void processTrack(const TFTask& task, size_t trackIndex, const FitContext& conte
   }
   counters[FitPasses] += fit.passes;
   counters[AtMaxPasses] += fit.passes >= MaxFitPasses;
+  if (gTrackDumpEvery > 0 && trackIndex % gTrackDumpEvery == 0) {
+    TrackDumpRecord record;
+    record.file = task.info->file;
+    record.entry = task.info->entry;
+    record.track = int(trackIndex);
+    record.passes = fit.passes;
+    record.nActive = int(fit.active.size());
+    record.nOutliers = int(std::count(fit.outlier.begin(), fit.outlier.end(), char(1)));
+    record.chi2 = float(fit.chi2);
+    record.ndf = fit.ndf;
+    record.q2pt = float(fit.qOverPt);
+    // the fitted state at a point: its reference + GBL's correction there
+    auto fitted = [&](size_t point, float* out) {
+      Eigen::VectorXd correction;
+      Eigen::MatrixXd covariance;
+      if (point >= fit.reference.size() || fit.trajectory->getResults(int(point + 1), correction, covariance) != 0) {
+        return;
+      }
+      auto parameters = toGbl(fit.reference[point]);
+      for (int parameter = 0; parameter < 5; ++parameter) {
+        parameters[parameter] += correction(parameter);
+      }
+      const auto state = fromGbl(parameters, fit.reference[point].getAlpha(), fit.reference[point].getX(), fit.reference[point]);
+      out[0] = float(state.getX());
+      out[1] = float(state.getY());
+      out[2] = float(state.getZ());
+      out[3] = float(state.getSnp());
+      out[4] = float(state.getTgl());
+    };
+    size_t firstTPC = 0;
+    while (firstTPC < fit.active.size() && clusters[fit.active[firstTPC]].type != Cluster::TPC) {
+      ++firstTPC;
+    }
+    fitted(firstTPC, record.first);
+    fitted(fit.active.size() - 1, record.last);
+    std::lock_guard<std::mutex> lock(gTrackDumpMutex);
+    gTrackDump.push_back(record);
+  }
   const int charge = fit.qOverPt > 0. ? 1 : 0;
   Eigen::VectorXd residuals(2);
   Eigen::VectorXd measurementErrors(2);
@@ -3435,6 +3518,21 @@ void fineMapCreatorGBL(std::string fileInput = "files.txt",                     
 {
   using namespace fine_map;
   const auto startTime = std::chrono::steady_clock::now();
+  // fit tests (11-26): see gKinkInner / gConvScale / gTrackDumpEvery
+  if (const char* value = gSystem->Getenv("FINE_KINK_INNER")) {
+    gKinkInner = std::max(0, std::atoi(value));
+  }
+  if (const char* value = gSystem->Getenv("FINE_CONV_SCALE")) {
+    gConvScale = std::max(1e-3, std::atof(value));
+  }
+  if (const char* value = gSystem->Getenv("FINE_TRACK_DUMP")) {
+    gTrackDumpEvery = std::max(0, std::atoi(value));
+  }
+  if (gKinkInner > 0 || gConvScale != 1. || gTrackDumpEvery > 0) {
+    LOGP(info, "fit tests: FINE_KINK_INNER {} (refits in a pass while the kink inflation changes), FINE_CONV_SCALE {} (x the convergence thresholds), "
+               "FINE_TRACK_DUMP every {}th track",
+         gKinkInner, gConvScale, gTrackDumpEvery);
+  }
   ROOT::EnableThreadSafety();
   if (runNumber < 0) {
     LOGP(fatal, "A run number is required");
@@ -3852,5 +3950,28 @@ void fineMapCreatorGBL(std::string fileInput = "files.txt",                     
   writeOutput(fileOutput, *binning, y2xBinning, z2xBinning, maxZ2X, sums, extraInfo, nFitted, minEntries, writeSums, runNumber,
               orbitResetMS, isPbPb, firstTFTime, lastTFTime, selected, edgeQASums.get(), padSumsData.get(), sShapeData.get(),
               edgeMoments.empty() ? nullptr : &edgeMoments, edgeTableFile.empty() ? nullptr : &edgeTable, edgeTableFile, edgeTermInfo);
+  if (gTrackDumpEvery > 0) {
+    const std::string dumpName = fileOutput.substr(0, fileOutput.rfind(".root")) + ".trackDump.root";
+    TFile dumpFile(dumpName.c_str(), "recreate");
+    TTree dumpTree("trackDump", "FINE_TRACK_DUMP: fitted tracks (every n-th of a TF)");
+    TrackDumpRecord record;
+    dumpTree.Branch("file", &record.file);
+    dumpTree.Branch("entry", &record.entry);
+    dumpTree.Branch("track", &record.track);
+    dumpTree.Branch("passes", &record.passes);
+    dumpTree.Branch("nActive", &record.nActive);
+    dumpTree.Branch("nOutliers", &record.nOutliers);
+    dumpTree.Branch("chi2", &record.chi2);
+    dumpTree.Branch("ndf", &record.ndf);
+    dumpTree.Branch("q2pt", &record.q2pt);
+    dumpTree.Branch("first", record.first, "first[5]/F");
+    dumpTree.Branch("last", record.last, "last[5]/F");
+    for (const auto& dumped : gTrackDump) {
+      record = dumped;
+      dumpTree.Fill();
+    }
+    dumpTree.Write();
+    LOGP(info, "FINE_TRACK_DUMP: {} tracks -> {}", gTrackDump.size(), dumpName);
+  }
   LOGP(info, "fineMapCreatorGBL: {:.1f} s", std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime).count());
 }
