@@ -64,8 +64,9 @@
 /// bin centres' positions, each term weighted with its voxel's volume, so the prior does not depend on the binning (coarse map, fine
 /// pass, refined bins) nor on the radius (the y/x and z/x bins grow with x); false: the taus are the second difference per bin (um).
 ///
-/// Input: one file, or "@<list>" = the files named in <list> (11-26: the chunks of a split stage 3 without their hadd; fineSums and
-/// OrbitLumiInfo chained over all of them in the list's order, user info and other trees from the first; the same map as from the hadd).
+/// Input: one file, or "@<list>" = the files named in <list> (11-26: the chunks of a split stage 3 without their hadd; OrbitLumiInfo
+/// chained over all of them in the list's order, user info and other trees from the first). The fineSums rows are read in parallel
+/// (min(nThreads, 16) threads, each with its own per-charge accumulators, ~2.7 GB each for the u48 grid; only the branches used here).
 ///
 /// Output: voxResTree with every voxel of the grid, DS = the nodes interpolated bilinearly to the voxel's position stat for the voxels that
 /// are data, the voxel's node and stat = the bin centre for the others, SmoothDone, entries at least 1 (TPCFastSpaceChargeCorrectionHelper
@@ -102,6 +103,7 @@
 #include "TKey.h"
 #include "TLeaf.h"
 #include "TNamed.h"
+#include "TROOT.h"
 #include "TTree.h"
 
 #include "Algorithm/RangeTokenizer.h"
@@ -1789,27 +1791,22 @@ void smoothVoxelMap(std::string inputFile = "voxRes.root",
   auto* voxResTree = input->Get<TTree>("voxResTree");
   auto* sumsTree = input->Get<TTree>("fineSums");
   auto* orbitLumiTree = input->Get<TTree>("OrbitLumiInfo");
-  std::unique_ptr<TChain> sumsChain;
   std::unique_ptr<TChain> orbitLumiChain;
   if (inputFiles.size() > 1) {
     if (voxResTree || !sumsTree || (source != "auto" && source != "fineSums")) {
       LOGP(error, "{}: a list input must be fineSums files without a voxResTree (stage-3 chunks)", inputFile);
       return;
     }
-    sumsChain = std::make_unique<TChain>("fineSums");
     orbitLumiChain = std::make_unique<TChain>("OrbitLumiInfo");
     for (const auto& file : inputFiles) {
-      if (sumsChain->Add(file.data()) != 1) {
-        LOGP(error, "{}: cannot add {} to the fineSums chain", inputFile, file);
+      if (orbitLumiChain->Add(file.data()) != 1) {
+        LOGP(error, "{}: cannot add {} to the OrbitLumiInfo chain", inputFile, file);
         return;
       }
-      orbitLumiChain->Add(file.data());
     }
-    LOGP(info, "{}: {} files, fineSums {} rows, OrbitLumiInfo {} entries", inputFile, inputFiles.size(), sumsChain->GetEntries(), orbitLumiChain->GetEntries());
+    LOGP(info, "{}: {} files, OrbitLumiInfo {} entries", inputFile, inputFiles.size(), orbitLumiChain->GetEntries());
     orbitLumiTree = orbitLumiChain.get();
   }
-  // the per-voxel rows: the chain of a list input, else the file's tree (the user info always from the first file's tree)
-  TTree* sumsRows = sumsChain ? static_cast<TTree*>(sumsChain.get()) : sumsTree;
   if (source == "auto") {
     source = voxResTree ? "voxResTree" : "fineSums";
   }
@@ -1866,39 +1863,119 @@ void smoothVoxelMap(std::string inputFile = "voxRes.root",
   // e.g. the hadd of a split stage 3's chunks, collapsed)
   std::vector<ChargeSums> sums;
   std::vector<std::array<ChargeSums, 2>> chargeSums;
+  // read in parallel (11-26): the tasks are entry ranges of the input files (a list input: one per file; one file: split into readThreads
+  // ranges), each thread adds its tasks (static assignment t, t + readThreads, ...) into its own per-charge accumulators, which are then
+  // added in thread order (reproducible); only the branches used here are read (not the edge / IDC moments of the fine pass's chunks)
   auto readSums = [&]() {
-    sums.assign(nVoxels, ChargeSums());
-    chargeSums.assign(nVoxels, {});
-    int voxelIndex = 0;
-    float entries[2] = {};
-    float position[2][3] = {};
-    float channelY[2][ChargeSums::NSums] = {};
-    float channelZ[2][ChargeSums::NSums] = {};
-    sumsRows->SetBranchAddress("voxel", &voxelIndex);
-    sumsRows->SetBranchAddress("entries", entries);
-    sumsRows->SetBranchAddress("position", position);
-    sumsRows->SetBranchAddress("y", channelY);
-    sumsRows->SetBranchAddress("z", channelZ);
-    for (long entry = 0; entry < sumsRows->GetEntries(); ++entry) {
-      sumsRows->GetEntry(entry);
-      if (voxelIndex < 0 || size_t(voxelIndex) >= nVoxels) {
-        LOGP(error, "{}: fineSums voxel {} outside the grid", inputFile, voxelIndex);
+    const int readThreads = std::max(1, std::min(nThreads, 16));
+    std::vector<std::string> taskFiles;
+    std::vector<std::array<long, 2>> taskRanges;
+    long nRowsTotal = 0;
+    for (const auto& name : inputFiles) {
+      std::unique_ptr<TFile> file(TFile::Open(name.data()));
+      auto* tree = file ? file->Get<TTree>("fineSums") : nullptr;
+      if (!tree) {
+        LOGP(error, "{}: no fineSums in {}", inputFile, name);
         return false;
       }
-      for (int charge = 0; charge < 2; ++charge) {
-        for (auto* total : {&sums[voxelIndex], &chargeSums[voxelIndex][charge]}) {
-          total->entries += entries[charge];
-          total->x += position[charge][0];
-          total->y2x += position[charge][1];
-          total->z2x += position[charge][2];
-          for (int sum = 0; sum < ChargeSums::NSums; ++sum) {
-            total->y[sum] += channelY[charge][sum];
-            total->z[sum] += channelZ[charge][sum];
+      const long nRows = tree->GetEntries();
+      nRowsTotal += nRows;
+      const long nSplit = inputFiles.size() >= size_t(readThreads) ? 1 : (readThreads + long(inputFiles.size()) - 1) / long(inputFiles.size());
+      for (long split = 0; split < nSplit; ++split) {
+        taskFiles.push_back(name);
+        taskRanges.push_back({nRows * split / nSplit, nRows * (split + 1) / nSplit});
+      }
+    }
+    ROOT::EnableThreadSafety();
+    std::vector<std::vector<std::array<ChargeSums, 2>>> partial(readThreads);
+    std::atomic<bool> ok{true};
+    auto readTasks = [&](int thread) {
+      auto& accumulator = partial[thread];
+      accumulator.assign(nVoxels, {});
+      for (size_t task = thread; task < taskFiles.size() && ok; task += readThreads) {
+        std::unique_ptr<TFile> file(TFile::Open(taskFiles[task].data()));
+        auto* tree = file ? file->Get<TTree>("fineSums") : nullptr;
+        if (!tree) {
+          LOGP(error, "{}: no fineSums in {}", inputFile, taskFiles[task]);
+          ok = false;
+          return;
+        }
+        int voxelIndex = 0;
+        float entries[2] = {};
+        float position[2][3] = {};
+        float channelY[2][ChargeSums::NSums] = {};
+        float channelZ[2][ChargeSums::NSums] = {};
+        tree->SetBranchStatus("*", false);
+        for (const char* branch : {"voxel", "entries", "position", "y", "z"}) {
+          tree->SetBranchStatus(branch, true);
+        }
+        tree->SetBranchAddress("voxel", &voxelIndex);
+        tree->SetBranchAddress("entries", entries);
+        tree->SetBranchAddress("position", position);
+        tree->SetBranchAddress("y", channelY);
+        tree->SetBranchAddress("z", channelZ);
+        for (long entry = taskRanges[task][0]; entry < taskRanges[task][1]; ++entry) {
+          tree->GetEntry(entry);
+          if (voxelIndex < 0 || size_t(voxelIndex) >= nVoxels) {
+            LOGP(error, "{}: fineSums voxel {} outside the grid ({})", inputFile, voxelIndex, taskFiles[task]);
+            ok = false;
+            return;
+          }
+          for (int charge = 0; charge < 2; ++charge) {
+            auto& total = accumulator[voxelIndex][charge];
+            total.entries += entries[charge];
+            total.x += position[charge][0];
+            total.y2x += position[charge][1];
+            total.z2x += position[charge][2];
+            for (int sum = 0; sum < ChargeSums::NSums; ++sum) {
+              total.y[sum] += channelY[charge][sum];
+              total.z[sum] += channelZ[charge][sum];
+            }
           }
         }
       }
+    };
+    std::vector<std::thread> threads;
+    for (int thread = 0; thread < readThreads; ++thread) {
+      threads.emplace_back(readTasks, thread);
     }
-    sumsRows->ResetBranchAddresses();
+    for (auto& thread : threads) {
+      thread.join();
+    }
+    if (!ok) {
+      return false;
+    }
+    // the threads' accumulators added per voxel range (in thread order), both charges into the total
+    sums.assign(nVoxels, ChargeSums());
+    chargeSums.assign(nVoxels, {});
+    auto add = [](ChargeSums& total, const ChargeSums& part) {
+      total.entries += part.entries;
+      total.x += part.x;
+      total.y2x += part.y2x;
+      total.z2x += part.z2x;
+      for (int sum = 0; sum < ChargeSums::NSums; ++sum) {
+        total.y[sum] += part.y[sum];
+        total.z[sum] += part.z[sum];
+      }
+    };
+    auto reduce = [&](size_t first, size_t last) {
+      for (size_t voxel = first; voxel < last; ++voxel) {
+        for (int charge = 0; charge < 2; ++charge) {
+          for (int thread = 0; thread < readThreads; ++thread) {
+            add(chargeSums[voxel][charge], partial[thread][voxel][charge]);
+          }
+          add(sums[voxel], chargeSums[voxel][charge]);
+        }
+      }
+    };
+    threads.clear();
+    for (int thread = 0; thread < readThreads; ++thread) {
+      threads.emplace_back(reduce, nVoxels * thread / readThreads, nVoxels * (thread + 1) / readThreads);
+    }
+    for (auto& thread : threads) {
+      thread.join();
+    }
+    LOGP(info, "{}: fineSums read with {} threads: {} files, {} tasks, {} rows", inputFile, readThreads, inputFiles.size(), taskFiles.size(), nRowsTotal);
     return true;
   };
   if (useSums) {
