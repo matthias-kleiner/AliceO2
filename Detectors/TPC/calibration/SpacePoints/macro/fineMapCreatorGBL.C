@@ -2936,7 +2936,14 @@ void writeOutput(const std::string& fileOutput, const TrackResiduals& binning, c
   }
   const int voxelsPerSector = binning.getNVoxelsPerSector();
   long nSolved = 0;
-  for (int sector = 0; sector < NSectors; ++sector) {
+  // env FINE_SUMS_ONLY=1 (11-26, the chunks of a split stage 3): no per-voxel solve and no voxResTree (smoothVoxelMap.C solves the summed
+  // chunks), only OrbitLumiInfo, fineSums and the QA histograms; the voxel loop + voxResTree were ~1/4 of a chunk job's output time
+  const char* sumsOnlyEnv = gSystem->Getenv("FINE_SUMS_ONLY");
+  const bool sumsOnly = sumsOnlyEnv && std::string(sumsOnlyEnv) == "1";
+  if (sumsOnly && !writeSums) {
+    LOGP(fatal, "FINE_SUMS_ONLY=1 needs writeSums");
+  }
+  for (int sector = 0; !sumsOnly && sector < NSectors; ++sector) {
     for (int binZ2X = 0; binZ2X < binning.getNZ2XBins(); ++binZ2X) {
       for (int binY2X = 0; binY2X < binning.getNY2XBins(); ++binY2X) {
         for (int binX = 0; binX < binning.getNXBins(); ++binX) {
@@ -2976,8 +2983,12 @@ void writeOutput(const std::string& fileOutput, const TrackResiduals& binning, c
       }
     }
   }
-  voxTree.Write();
-  LOGP(info, "{}: {} voxels, {} solved (min entries {}), not smoothed (DS = D)", fileOutput, sums.size(), nSolved, minEntries);
+  if (sumsOnly) {
+    LOGP(info, "{}: FINE_SUMS_ONLY: no voxel solve, no voxResTree ({} voxels in fineSums)", fileOutput, sums.size());
+  } else {
+    voxTree.Write();
+    LOGP(info, "{}: {} voxels, {} solved (min entries {}), not smoothed (DS = D)", fileOutput, sums.size(), nSolved, minEntries);
+  }
 
   TTree orbitLumiTree("OrbitLumiInfo", "Orbit and Lumi Info");
   int64_t orbitResetTimeMS = orbitResetMS;
@@ -3240,7 +3251,7 @@ long runPass(const std::vector<const TFInfo*>& passTFs, const std::vector<std::s
     size_t lastTrack = 0;
     while (queue.next(task, firstTrack, lastTrack)) {
       // edge moments (11-20): the TF's regressors, centred on the table (u = IDC of the side, v_L, v_R per sector)
-      const auto* edgeRow = context.edgeTable ? context.edgeTable->lookup(long(task->info->timeMS)) : nullptr;
+      const auto* edgeRow = context.edgeMoments && context.edgeTable ? context.edgeTable->lookup(long(task->info->timeMS)) : nullptr;
       for (size_t track = firstTrack; track < lastTrack; ++track) {
         const size_t firstNew = batch.size();
         processTrack(*task, track, context, localCounters, clusters, batch, localQA.get());
@@ -3799,9 +3810,14 @@ void fineMapCreatorGBL(std::string fileInput = "files.txt",                     
     if (!writeSums || !edgeTable.load(edgeTableFile)) {
       LOGP(fatal, "edgeTableFile {}: no entries read, or writeSums is off (the moments go into fineSums)", edgeTableFile);
     }
-    edgeMoments.resize(sums.size());
+    // env FINE_EDGE_MOMENTS=0 (11-26): no per-voxel edge / IDC moments (only gsi/binning/cbc2/idcDerivative.C reads them, smoothVoxelMap.C
+    // does not merge them): saves their allocation (~0.9 kB per voxel) and 80 % of a stage-3 chunk file; the table stays for the edge term
+    const char* momentsEnv = gSystem->Getenv("FINE_EDGE_MOMENTS");
+    if (!(momentsEnv && std::string(momentsEnv) == "0")) {
+      edgeMoments.resize(sums.size());
+      context.edgeMoments = &edgeMoments;
+    }
     context.edgeTable = &edgeTable;
-    context.edgeMoments = &edgeMoments;
     long nTFsWithoutEntry = 0;
     for (const auto* tf : fitTFs) {
       nTFsWithoutEntry += edgeTable.lookup(long(tf->timeMS)) == nullptr;
