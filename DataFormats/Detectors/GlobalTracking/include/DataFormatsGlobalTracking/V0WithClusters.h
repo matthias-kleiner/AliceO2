@@ -166,6 +166,33 @@ struct V0WithClusters {
 
   const V0Prong& prong(int ip) const { return ip == 0 ? prongPos : prongNeg; } ///< 0: positive, 1: negative (as V0::getProng)
   V0Prong& prong(int ip) { return ip == 0 ? prongPos : prongNeg; }
+
+  // decay-tagged species (no data member: follows from selection and the prong order), e.g. TTree::Draw selections "v0s.isLambda()",
+  // "v0s.legPID(0)==4" (protons of Lambda decays)
+  static constexpr uint8_t TypeBits = K0 | Lambda | AntiLambda | Gamma;
+  bool isK0() const { return (selection & TypeBits) == K0; }                 ///< K0s and no other type (far V0s included: isFar())
+  bool isLambda() const { return (selection & TypeBits) == Lambda; }         ///< Lambda and no other type
+  bool isAntiLambda() const { return (selection & TypeBits) == AntiLambda; } ///< anti-Lambda and no other type
+  bool isGamma() const { return (selection & TypeBits) == Gamma; }           ///< photon conversion and no other type
+  bool isFar() const { return selection & Far; }
+  bool isBestForLegs() const { return selection & BestForLegs; }
+  /// species of prong ip (0 positive, 1 negative) from the decay, as o2::track::PID::ID (0 e, 2 pi, 4 p): K0s pi+ pi-, Lambda p pi-,
+  /// anti-Lambda pi+ pbar, photon e+ e-; -1 if not exactly one type bit is set (far V0s in the wide K0s and Lambda windows can have two)
+  int legPID(int ip) const
+  {
+    switch (selection & TypeBits) {
+      case K0:
+        return o2::track::PID::Pion;
+      case Lambda:
+        return ip == 0 ? o2::track::PID::Proton : o2::track::PID::Pion;
+      case AntiLambda:
+        return ip == 0 ? o2::track::PID::Pion : o2::track::PID::Proton;
+      case Gamma:
+        return o2::track::PID::Electron;
+      default:
+        return -1;
+    }
+  }
   // v5: prongs and their clusters inside the V0 (before: per-TF prong and cluster tables addressed by index ranges)
   ClassDefNV(V0WithClusters, 5);
 };
