@@ -28,6 +28,7 @@
 #include "Spline2DHelper.h"
 #include "Riostream.h"
 #include <fairlogger/Logger.h>
+#include <cmath>
 #include <thread>
 #include "TStopwatch.h"
 #include "TTreeReader.h"
@@ -948,7 +949,8 @@ void TPCFastSpaceChargeCorrectionHelper::initInverse(o2::gpu::TPCFastSpaceCharge
 
 void TPCFastSpaceChargeCorrectionHelper::initInverse(std::vector<o2::gpu::TPCFastSpaceChargeCorrection*>& corrections, const std::vector<float>& scaling, bool prn)
 {
-  /// initialise inverse transformation
+  /// initialise inverse transformation: per row, a spline of the (scaled, summed) direct correction d as a function of the REAL position,
+  /// fitted to the exact inverse on a regular grid of real positions (see the fit points below)
   TStopwatch watch;
   LOG(info) << "fast space charge correction helper: init inverse";
 
@@ -969,6 +971,9 @@ void TPCFastSpaceChargeCorrectionHelper::initInverse(std::vector<o2::gpu::TPCFas
     auto& rowInfo = correction.getRowInfo(row);
     rowInfo.gridReal = rowInfo.gridMeasured;
   }
+
+  std::vector<long> nNewton(mNthreads, 0); // fit points that needed the Newton solve, per thread
+  std::vector<long> nFailed(mNthreads, 0); // fit points whose solve did not converge, per thread
 
   for (int sector = 0; sector < mGeo.getNumberOfSectors(); sector++) {
     // LOG(info) << "inverse transform for sector " << sector ;
@@ -1016,28 +1021,132 @@ void TPCFastSpaceChargeCorrectionHelper::initInverse(std::vector<o2::gpu::TPCFas
         dataPointF.reserve(3 * gridU.size() * gridV.size());
         dataPointWeight.reserve(gridU.size() * gridV.size());
 
+        // the summed (scaled) direct correction at a measured position y, z of the row
+        auto directCorrection = [&](double y, double z, double& dx, double& dy, double& dz) {
+          dx = 0.;
+          dy = 0.;
+          dz = 0.;
+          for (int i = 0; i < corrections.size(); ++i) {
+            float dxTmp, dyTmp, dzTmp;
+            corrections[i]->getCorrectionLocal(sector, row, y, z, dxTmp, dyTmp, dzTmp);
+            dx += dxTmp * scaling[i];
+            dy += dyTmp * scaling[i];
+            dz += dzTmp * scaling[i];
+          }
+        };
+
+        // The fit points sit on a regular grid in REAL coordinates (10 per knot interval, every knot cell covered). At each real position r
+        // the measured position m with m + d(m) = r is solved and the inverse there is d(m). Moving the measured grid points by the
+        // correction instead (the previous scheme) leaves knot cells without any point wherever the correction pushes the clusters away
+        // (e.g. the narrow cells at the sector edges), and those cells were then only held by the spline helper's tiny smoothness term.
+        // Outside the measured grid d is the clamped edge value, so the inverse continues with the edge correction.
+        std::vector<char> converged;
+        converged.reserve(gridU.size() * gridV.size());
         for (int iu = 0; iu < gridU.size(); iu++) {
           for (int iv = 0; iv < gridV.size(); iv++) {
-            float y, z;
-            correction.convGridToLocal(sector, row, gridU[iu], gridV[iv], y, z);
-            double dx = 0, dy = 0, dz = 0;
-
-            // add corrections
-            for (int i = 0; i < corrections.size(); ++i) {
-              float dxTmp, dyTmp, dzTmp;
-              corrections[i]->getCorrectionLocal(sector, row, y, z, dxTmp, dyTmp, dzTmp);
-              dx += dxTmp * scaling[i];
-              dy += dyTmp * scaling[i];
-              dz += dzTmp * scaling[i];
+            float yReal, zReal;
+            correction.convGridToRealLocal(sector, row, gridU[iu], gridV[iv], yReal, zReal);
+            float pointU, pointV, scale;
+            correction.convRealLocalToGrid(sector, row, yReal, zReal, pointU, pointV, scale);
+            auto residual = [&](double y, double z, double& ry, double& rz, double& dx, double& dy, double& dz) {
+              directCorrection(y, z, dx, dy, dz);
+              ry = y + dy - yReal;
+              rz = z + dz - zReal;
+            };
+            constexpr double kTolerance = 1.e-4; // cm
+            double y = yReal;
+            double z = zReal;
+            double ry = 0.;
+            double rz = 0.;
+            double dx = 0.;
+            double dy = 0.;
+            double dz = 0.;
+            bool ok = false;
+            // fixed-point iteration m = r - d(m): converges where the correction changes by less than the distance
+            for (int it = 0; it < 30 && !ok; ++it) {
+              residual(y, z, ry, rz, dx, dy, dz);
+              ok = std::hypot(ry, rz) < kTolerance;
+              if (!ok) {
+                y = yReal - dy;
+                z = zReal - dz;
+              }
             }
-            float gridU, gridV, scale;
-            correction.convRealLocalToGrid(sector, row, y + dy, z + dz, gridU, gridV, scale);
-            dataPointGridU.push_back(gridU);
-            dataPointGridV.push_back(gridV);
+            if (!ok) { // Newton with a numerical Jacobian and step halving
+              nNewton[iThread]++;
+              y = yReal - dy;
+              z = zReal - dz;
+              for (int it = 0; it < 30 && !ok; ++it) {
+                constexpr double kStep = 1.e-2; // cm
+                double r1y, r1z, r2y, r2z, tx, ty, tz;
+                residual(y, z, ry, rz, dx, dy, dz);
+                const double norm0 = std::hypot(ry, rz);
+                if (norm0 < kTolerance) {
+                  ok = true;
+                  break;
+                }
+                residual(y + kStep, z, r1y, r1z, tx, ty, tz);
+                residual(y, z + kStep, r2y, r2z, tx, ty, tz);
+                const double jyy = (r1y - ry) / kStep;
+                const double jyz = (r2y - ry) / kStep;
+                const double jzy = (r1z - rz) / kStep;
+                const double jzz = (r2z - rz) / kStep;
+                const double det = jyy * jzz - jyz * jzy;
+                if (std::abs(det) < 1.e-6) {
+                  break;
+                }
+                const double stepY = -(jzz * ry - jyz * rz) / det;
+                const double stepZ = -(-jzy * ry + jyy * rz) / det;
+                double lambda = 1.;
+                for (int k = 0; k < 10; ++k, lambda *= 0.5) {
+                  double qy, qz;
+                  residual(y + lambda * stepY, z + lambda * stepZ, qy, qz, tx, ty, tz);
+                  if (std::hypot(qy, qz) < norm0) {
+                    break;
+                  }
+                }
+                y += lambda * stepY;
+                z += lambda * stepZ;
+              }
+              if (ok) {
+                residual(y, z, ry, rz, dx, dy, dz);
+              }
+            }
+            if (!ok) {
+              nFailed[iThread]++;
+            }
+            converged.push_back(ok);
+            dataPointGridU.push_back(pointU);
+            dataPointGridV.push_back(pointV);
             dataPointF.push_back(scale * dx);
             dataPointF.push_back(scale * dy);
             dataPointF.push_back(scale * dz);
             dataPointWeight.push_back(1.);
+          }
+        }
+
+        // a point whose solve failed takes the value of the nearest converged point of the row, so that its knot cell keeps data
+        std::vector<size_t> convergedPoints;
+        for (size_t i = 0; i < converged.size(); ++i) {
+          if (converged[i]) {
+            convergedPoints.push_back(i);
+          }
+        }
+        for (size_t i = 0; i < converged.size(); ++i) {
+          if (converged[i] || convergedPoints.empty()) {
+            continue;
+          }
+          size_t nearest = convergedPoints.front();
+          double nearestDist2 = 1.e30;
+          for (size_t j : convergedPoints) {
+            const double du = dataPointGridU[j] - dataPointGridU[i];
+            const double dv = dataPointGridV[j] - dataPointGridV[i];
+            if (du * du + dv * dv < nearestDist2) {
+              nearestDist2 = du * du + dv * dv;
+              nearest = j;
+            }
+          }
+          for (int k = 0; k < 3; ++k) {
+            dataPointF[3 * i + k] = dataPointF[3 * nearest + k];
           }
         }
 
@@ -1073,7 +1182,13 @@ void TPCFastSpaceChargeCorrectionHelper::initInverse(std::vector<o2::gpu::TPCFas
 
   } // sector
   float duration = watch.RealTime();
-  LOGP(info, "Inverse tooks: {}s", duration);
+  long nNewtonTotal = 0;
+  long nFailedTotal = 0;
+  for (int i = 0; i < mNthreads; i++) {
+    nNewtonTotal += nNewton[i];
+    nFailedTotal += nFailed[i];
+  }
+  LOGP(info, "Inverse tooks: {}s; fit points solved with Newton: {}, not converged (value of the nearest converged point): {}", duration, nNewtonTotal, nFailedTotal);
 }
 
 void TPCFastSpaceChargeCorrectionHelper::addCorrections(
