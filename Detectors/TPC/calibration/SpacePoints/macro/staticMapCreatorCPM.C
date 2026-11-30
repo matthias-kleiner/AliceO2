@@ -1050,17 +1050,64 @@ struct SectorVeto {
 ///   s * ((1 - vD0 / vD_file - b_side) * L + vD0 * (t00 - t0_file)),   L = 250 cm - |z|, s = +1 A, -1 C
 /// = the common reference (vD0, t00) minus the window's vD slope b (vD = vD0 (1 + b), t0 constant for the run; o2_macros
 /// gsi/dcaseries/vdJointFit.C outMode 3 vdTable.txt): the coarse map of the window on the frame of the joint vD fit.
+/// Optional 5th token = a file with the VDriftTgl objects the residuals were produced with, lines "obj <valid from ms> <valid until ms>
+/// <getVDrift>" (other lines ignored; o2_macros gsi/fromscratch/readout/vdObjects.C): the stored TPCVDriftRef is the aggregator's value at
+/// slot finalization, so the late files of an object period carry the NEXT object's vD (old productions and the Mille-2 residuals of
+/// 568041: up to ~0.4 mm at full drift). With the objects, the reference of each TF = getVDrift of the object valid at its time (as
+/// gblfit io/DriftNorm.h and makeVD.C recoverVDriftRef); TFs outside every object keep the file's stored value. t0 stays the stored one.
 struct DriftNorm {
+  struct RefObj {
+    int64_t fromMS = 0;
+    int64_t untilMS = 0;
+    double vDrift = 0.;
+  };
   bool on = false;
   double vD0 = 0.;              ///< common reference vD, cm/us
   double t00 = 0.;              ///< common reference t0, us
   std::array<double, 2> b = {}; ///< the window's vD / vD0 - 1, A and C
+  std::string objFile;          ///< the VDriftTgl object list (empty: the stored per-file reference)
+  std::vector<RefObj> refObjs;  ///< sorted by fromMS
   bool parse(const std::string& values)
   {
     std::istringstream in(values);
     in >> vD0 >> t00 >> b[0] >> b[1];
     on = !in.fail() && vD0 > 0.;
+    if (on && (in >> objFile)) {
+      std::ifstream f(objFile);
+      if (!f) {
+        LOGP(fatal, "driftNorm: cannot open the VDriftTgl object list {}", objFile);
+      }
+      std::string line;
+      while (std::getline(f, line)) {
+        if (line.rfind("obj ", 0) != 0) {
+          continue;
+        }
+        std::istringstream l(line.substr(4));
+        RefObj o;
+        if (l >> o.fromMS >> o.untilMS >> o.vDrift && o.vDrift > 0. && o.untilMS > o.fromMS) {
+          refObjs.push_back(o);
+        }
+      }
+      if (refObjs.empty()) {
+        LOGP(fatal, "driftNorm: no 'obj <from> <until> <vD>' lines in {}", objFile);
+      }
+      std::sort(refObjs.begin(), refObjs.end(), [](const RefObj& x, const RefObj& y) { return x.fromMS < y.fromMS; });
+    }
     return on;
+  }
+  /// the reference vD of a TF at time t (ms): the last object starting at or before t whose validity contains t; 0 = none
+  double refVDAt(int64_t t) const
+  {
+    double v = 0.;
+    for (const auto& o : refObjs) {
+      if (o.fromMS > t) {
+        break;
+      }
+      if (t < o.untilMS) {
+        v = o.vDrift;
+      }
+    }
+    return v;
   }
 };
 
@@ -1598,6 +1645,9 @@ void doFileProcessing(const int iThread,
     // fineMapCreatorGBL.C, since the records reader is done with the tree here)
     float fileDriftF = 0.f;
     float fileDriftDt = 0.f;
+    float fileRefVD = 0.f;    // the file's stored reference (driftNorm)
+    long nTFsRefRecovered = 0; // driftNorm with objects: TFs whose object vD differs from the stored one
+    long nTFsRefNoObject = 0;  // driftNorm with objects: TFs outside every object (stored reference kept)
     if (driftNorm.on) {
       auto* recordsTree = treeRecords->GetTree();
       float refVD = 0.f;
@@ -1612,6 +1662,7 @@ void doFileProcessing(const int iThread,
       if (!(refVD > 0.f)) {
         LOGP(fatal, "[Thread{}] driftNorm: TPCVDriftRef {} in {}", iThread, refVD, fileName);
       }
+      fileRefVD = refVD;
       fileDriftF = 1. - driftNorm.vD0 / refVD;
       fileDriftDt = driftNorm.vD0 * (driftNorm.t00 - refT0);
       LOGP(info, "[Thread{}] driftNorm: {} has vD {} cm/us, t0 {} us", iThread, fileName, refVD, refT0);
@@ -2023,6 +2074,17 @@ void doFileProcessing(const int iThread,
         }
         pkg->driftF = fileDriftF;
         pkg->driftDt = fileDriftDt;
+        if (driftNorm.on && !driftNorm.refObjs.empty()) { // the reference the TF was really made with (DriftNorm objFile)
+          const double objVD = driftNorm.refVDAt(tfTimeInMS);
+          if (objVD > 0.) {
+            pkg->driftF = 1. - driftNorm.vD0 / objVD;
+            if (std::abs(objVD - fileRefVD) > 1.e-6) {
+              ++nTFsRefRecovered;
+            }
+          } else {
+            ++nTFsRefNoObject;
+          }
+        }
         pkg->trackRefsVec = **trackRefs;
         pkg->trackDataVec = **trackData;
         pkg->unbinnedResidualsVec = **unbinnedResiduals;
@@ -2537,6 +2599,10 @@ void doFileProcessing(const int iThread,
     // just reclaiming the thread, not a real wait. Must happen before perfStats->Finish()/Print() below,
     // since perfStats is only ever touched by the producer thread.
     producerThread.join();
+    if (driftNorm.on && !driftNorm.refObjs.empty()) {
+      LOGP(info, "[Thread{}] driftNorm objects: {} has stored vD {}; {} TFs on another object's vD, {} TFs without an object (stored vD kept)",
+           iThread, fileName, fileRefVD, nTFsRefRecovered, nTFsRefNoObject);
+    }
 
     if (perfStats) {
       perfStats->Finish();
@@ -2628,7 +2694,8 @@ void staticMapCreatorCPM(std::string fileInput = "files.txt",
                                                                 // gsi/edgedipole/TASK_SPIKES_1116). Empty (default): off
                          std::string driftNorm = "")            // "vD0 t00 bA bC": cluster z and residual dz from each file's drift reference onto
                                                                 // the common one minus the window's vD slope (see DriftNorm; vdJointFit.C outMode 3
-                                                                // vdTable.txt). Empty (default): as stored
+                                                                // vdTable.txt). Empty (default): as stored. Optional 5th token "vD0 t00 bA bC
+                                                                // <objFile>": per-TF reference from the VDriftTgl object list (DriftNorm)
 {
   LOGP(info, "TrackData::filterFlag {}, UnbinnedResid::rejected {}",
        HasFilterFlagMember<TrackData>::value ? "available" : "NOT available (old O2, cut skipped)",
@@ -2912,10 +2979,14 @@ void staticMapCreatorCPM(std::string fileInput = "files.txt",
   DriftNorm driftNormP;
   if (!driftNorm.empty()) {
     if (!driftNormP.parse(driftNorm)) {
-      LOGP(fatal, "driftNorm '{}': expected 'vD0 t00 bA bC'", driftNorm);
+      LOGP(fatal, "driftNorm '{}': expected 'vD0 t00 bA bC [objFile]'", driftNorm);
     }
     LOGP(info, "driftNorm: cluster z on vD0 {} cm/us, t00 {} us, minus the window's vD slope A {} C {}", driftNormP.vD0, driftNormP.t00, driftNormP.b[0],
          driftNormP.b[1]);
+    if (!driftNormP.refObjs.empty()) {
+      LOGP(info, "driftNorm: per-TF reference vD from {} VDriftTgl objects of {} (stored per-file reference only outside them)",
+           driftNormP.refObjs.size(), driftNormP.objFile);
+    }
   }
   LOGP(info, "voxResTree from the {}{}", voxelMethod == 1 ? "residual slope method" : "CPM", writeSlopeSums ? ", residual slope sums written (fineSums)" : "");
   if (slopeWeightMode != 0 && slopeWeightMode != 1) {
