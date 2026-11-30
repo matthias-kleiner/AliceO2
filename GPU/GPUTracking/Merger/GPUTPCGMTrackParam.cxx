@@ -114,7 +114,9 @@ GPUd() bool GPUTPCGMTrackParam::Fit(GPUTPCGMMerger& GPUrestrict() merger, GPUTPC
 
     ResetCovariance();
     prop.SetSeedingErrors(!(refit && !retryAttempt));
-    prop.SetFitInProjections(true); // param.rec.fitInProjections == -1 ? (iWay == 0) : param.rec.fitInProjections); // TODO: Reenable once fixed
+    // fitInProjections: -1 (default) = every pass in projections (as since 2025-08-30); 0 = no pass; 1 = every pass; 2 = only the first pass
+    // (the behaviour before 2025-08-30). The projected update biases the fitted tgl at large |tgl| and low pT.
+    prop.SetFitInProjections(param.rec.fitInProjections < 0 ? true : (param.rec.fitInProjections == 2 ? iWay == 0 : param.rec.fitInProjections != 0));
     prop.SetPropagateBzOnly(param.rec.fitPropagateBzOnly == -1 ? !finalFit : param.rec.fitPropagateBzOnly);
     prop.SetMatLUT((param.rec.useMatLUT && finalFit) ? merger.GetConstantMem()->calibObjects.matLUT : nullptr);
     prop.SetTrack(this, iWay && (!rebuilt || iWay > wayRebuildStart + 2) ? prop.GetAlpha() : Alpha);

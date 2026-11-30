@@ -89,7 +89,7 @@ GPUd() void GPUTrackingRefit::initProp<GPUgeneric() GPUTPCGMPropagator>(GPUTPCGM
   prop.SetMaterialTPC();
   prop.SetMaxSinPhi(constants::MAX_SIN_PHI);
   prop.SetSeedingErrors(false);
-  prop.SetFitInProjections(mPparam->rec.fitInProjections != 0);
+  prop.SetFitInProjections(mPparam->rec.fitInProjections < 0 || mPparam->rec.fitInProjections == 1); // 2: projections only in the first pass of the tracker, a refit is a final pass
   prop.SetPropagateBzOnly(false);
   prop.SetPolynomialField(&mPparam->polynomialField);
   prop.SetMatLUT(mPmatLUT);
