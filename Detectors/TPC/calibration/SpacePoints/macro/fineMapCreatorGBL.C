@@ -581,8 +581,58 @@ struct TFInfo {
   float idcA = 0.f;
   float idcC = 0.f;
   float lumiScale = 0.f;
-  float refVD = 0.f; ///< the drift reference of the TF's residual file (records tree TPCVDriftRef), cm/us; 0: not read
-  float refT0 = 0.f; ///< TPCDriftTimeOffsetRef, us
+  double refVD = 0.; ///< the drift reference of the TF's residual file (records tree TPCVDriftRef; with FINE_DRIFT_NORM objects: the object's), cm/us; 0: not read
+  float refT0 = 0.f;  ///< TPCDriftTimeOffsetRef, us
+  int64_t tfTimeMS = 0; ///< the TF time with the integer arithmetic of staticMapCreatorCPM.C (VDriftTgl object lookup)
+};
+
+/// FINE_DRIFT_NORM 5th token: the VDriftTgl objects the residuals were produced with, lines "obj <valid from ms> <valid until ms> <getVDrift>"
+/// (other lines ignored; o2_macros gsi/fromscratch/readout/vdObjects.C), as staticMapCreatorCPM.C DriftNorm. The stored TPCVDriftRef of a file is
+/// the aggregator's value at slot finalization, so the late files of an object period carry the NEXT object's vD; with the objects each TF's
+/// reference = getVDrift of the object valid at its time; TFs outside every object keep the stored value; t0 stays the stored one.
+struct VDriftRefObjects {
+  struct Obj {
+    int64_t fromMS = 0;
+    int64_t untilMS = 0;
+    double vDrift = 0.;
+  };
+  std::vector<Obj> objs; ///< sorted by fromMS
+  void load(const std::string& fileName)
+  {
+    std::ifstream in(fileName);
+    if (!in) {
+      LOGP(fatal, "FINE_DRIFT_NORM: cannot open the VDriftTgl object list {}", fileName);
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.rfind("obj ", 0) != 0) {
+        continue;
+      }
+      std::istringstream l(line.substr(4));
+      Obj o;
+      if (l >> o.fromMS >> o.untilMS >> o.vDrift && o.vDrift > 0. && o.untilMS > o.fromMS) {
+        objs.push_back(o);
+      }
+    }
+    if (objs.empty()) {
+      LOGP(fatal, "FINE_DRIFT_NORM: no 'obj <from> <until> <vD>' lines in {}", fileName);
+    }
+    std::sort(objs.begin(), objs.end(), [](const Obj& x, const Obj& y) { return x.fromMS < y.fromMS; });
+  }
+  /// the reference vD at time t (ms): the last object starting at or before t whose validity contains t; 0 = none
+  double at(int64_t t) const
+  {
+    double v = 0.;
+    for (const auto& o : objs) {
+      if (o.fromMS > t) {
+        break;
+      }
+      if (t < o.untilMS) {
+        v = o.vDrift;
+      }
+    }
+    return v;
+  }
 };
 
 /// the TFs of the input files with their time as staticMapCreatorCPM.C (orbit reset + firstTForbit of the records tree; in data the
@@ -649,6 +699,7 @@ std::vector<TFInfo> scanTFs(const std::vector<std::string>& files, long firstEnt
       tf.timeMS = orbitResetMS + double(firstOrbits[entry]) * o2::constants::lhc::LHCOrbitMUS * 1e-3;
       tf.refVD = fileRefVD;
       tf.refT0 = fileRefT0;
+      tf.tfTimeMS = tfTimeInMS;
       tfs.push_back(tf);
     }
   }
@@ -3748,7 +3799,9 @@ void fineMapCreatorGBL(std::string fileInput = "files.txt",                     
   context.lastRowsInFit = lastRowsInFit;
   // env FINE_DRIFT_NORM="vD0 t00 bA bC" (dcaseries vdJointFit.C outMode 1, 11-14): every cluster's z from its file's drift reference
   // (records tree) onto the common one, z += s * ((1 - vD0 / vD_file) * L + vD0 * (t00 - t0_file) - b_side * L), L = 250 - |z|, s = +1 A,
-  // -1 C: the frame of the vD/t0-cleaned coarse maps (t0 constant for the run, the window's vD slope b removed)
+  // -1 C: the frame of the vD/t0-cleaned coarse maps (t0 constant for the run, the window's vD slope b removed).
+  // Optional 5th token "vD0 t00 bA bC <objFile>" (12-01): per-TF reference vD from the VDriftTgl object list (VDriftRefObjects), as
+  // staticMapCreatorCPM.C driftNorm
   if (const char* norm = gSystem->Getenv("FINE_DRIFT_NORM")) {
     std::istringstream in(norm);
     in >> context.driftVD0 >> context.driftT00 >> context.driftSlope[0] >> context.driftSlope[1];
@@ -3756,7 +3809,34 @@ void fineMapCreatorGBL(std::string fileInput = "files.txt",                     
     LOGP(info, "FINE_DRIFT_NORM {}: vD0 {} cm/us, t00 {} us, window vD slope A {} C {}", context.driftNorm ? "on" : "NOT parsed", context.driftVD0, context.driftT00,
          context.driftSlope[0], context.driftSlope[1]);
     if (!context.driftNorm) {
-      LOGP(fatal, "FINE_DRIFT_NORM='{}': expected 'vD0 t00 bA bC'", norm);
+      LOGP(fatal, "FINE_DRIFT_NORM='{}': expected 'vD0 t00 bA bC [objFile]'", norm);
+    }
+    std::string objFile;
+    if (in >> objFile) {
+      VDriftRefObjects refObjs;
+      refObjs.load(objFile);
+      LOGP(info, "FINE_DRIFT_NORM: per-TF reference vD from {} VDriftTgl objects of {} (stored per-file reference only outside them)", refObjs.objs.size(), objFile);
+      std::vector<long> nRecovered(files.size(), 0);
+      std::vector<long> nNoObject(files.size(), 0);
+      std::vector<double> storedVD(files.size(), 0.);
+      for (auto& tf : tfs) {
+        storedVD[tf.file] = tf.refVD;
+        const double objVD = refObjs.at(tf.tfTimeMS);
+        if (!(objVD > 0.)) {
+          ++nNoObject[tf.file];
+          continue;
+        }
+        if (std::abs(objVD - tf.refVD) > 1.e-6) {
+          ++nRecovered[tf.file];
+        }
+        tf.refVD = objVD;
+      }
+      for (size_t i = 0; i < files.size(); ++i) {
+        if (storedVD[i] > 0.) {
+          LOGP(info, "FINE_DRIFT_NORM objects: {} has stored vD {}; {} TFs on another object's vD, {} TFs without an object (stored vD kept)", files[i], storedVD[i],
+               nRecovered[i], nNoObject[i]);
+        }
+      }
     }
   }
   if (lastRowsInFit) {
