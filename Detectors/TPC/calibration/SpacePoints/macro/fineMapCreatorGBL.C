@@ -3612,9 +3612,21 @@ void fineMapCreatorGBL(std::string fileInput = "files.txt",                     
   const auto runDuration = ccdb.getRunDuration(runNumber);
   const long midRunTime = runDuration.first + (runDuration.second - runDuration.first) / 2;
   ccdb.setTimestamp(midRunTime);
+  // env FINE_CCDB_ALIGN_PATH (12-02): a CCDB folder on the same server with another alignment's GLO/Config/GeometryAligned and
+  // GLO/Param/MatLUT (e.g. "TestReco/MP2Validation" for residuals produced with that alignment): the ITS sensor frames of the track fit
+  // and the material LUT of the propagator are then taken from there instead of the default paths
+  const char* alignPathEnv = gSystem->Getenv("FINE_CCDB_ALIGN_PATH");
+  const std::string alignPath = alignPathEnv ? alignPathEnv : "";
+  const std::string matLutPath = alignPath.empty() ? "GLO/Param/MatLUT" : alignPath + "/GLO/Param/MatLUT";
+  const std::string geometryPath = alignPath.empty() ? "GLO/Config/GeometryAligned" : alignPath + "/GLO/Config/GeometryAligned";
   const double orbitResetMS = (*ccdb.get<std::vector<int64_t>>("CTP/Calib/OrbitReset"))[0] * 1e-3;
   const auto* magField = ccdb.get<o2::parameters::GRPMagField>("GLO/Config/GRPMagField");
-  const auto* matLut = o2::base::MatLayerCylSet::rectifyPtrFromFile(ccdb.get<o2::base::MatLayerCylSet>("GLO/Param/MatLUT"));
+  auto* matLutRaw = ccdb.get<o2::base::MatLayerCylSet>(matLutPath);
+  if (!matLutRaw) {
+    LOGP(fatal, "No material LUT at {}", matLutPath);
+  }
+  const auto* matLut = o2::base::MatLayerCylSet::rectifyPtrFromFile(matLutRaw);
+  LOGP(info, "material LUT from {}", matLutPath);
   o2::base::Propagator::initFieldFromGRP(magField);
   o2::base::Propagator::Instance()->setMatLUT(matLut);
   o2::base::PropagatorD::Instance()->setMatLUT(matLut);
@@ -3705,15 +3717,21 @@ void fineMapCreatorGBL(std::string fileInput = "files.txt",                     
   // geometry, data with the aligned one
   if (itsInFit > 0) {
     if (isMC) {
+      if (!alignPath.empty()) {
+        LOGP(fatal, "FINE_CCDB_ALIGN_PATH {} given for MC (reconstructed with the ideal geometry)", alignPath);
+      }
       ccdb.getForTimeStamp<TGeoManager>("GLO/Config/Geometry", IdealGeometryTimeStamp);
+    } else if (!alignPath.empty()) {
+      ccdb.getSpecific<TGeoManager>(geometryPath, midRunTime); // sets gGeoManager: UnbinnedResid::init then keeps it
     }
     o2::tpc::UnbinnedResid::init(midRunTime);
     if (!gGeoManager) {
       LOGP(fatal, "No geometry for the ITS sensors");
     }
     o2::its::GeometryTGeo::Instance();
-    LOGP(info, "ITS clusters{} in the track fit, {} geometry; slopes from the {}; kinks before the TPC beyond {} sigma inflated",
-         itsInFit > 1 ? " and the primary vertex" : "", isMC ? "ideal (MC)" : "aligned", fitSlopes ? "fitted track" : "reference", KinkTailPull);
+    LOGP(info, "ITS clusters{} in the track fit, {} geometry{}; slopes from the {}; kinks before the TPC beyond {} sigma inflated",
+         itsInFit > 1 ? " and the primary vertex" : "", isMC ? "ideal (MC)" : "aligned", isMC ? "" : " from " + geometryPath,
+         fitSlopes ? "fitted track" : "reference", KinkTailPull);
   }
   long nTFsNoIDC = 0;
   for (auto& tf : tfs) {
