@@ -1305,6 +1305,29 @@ inline float snapClusterY(float y, float padWidth, float padAtYZero)
   return float((padAtYZero - std::round(pad * 64.) / 64.) * padWidth);
 }
 
+/// per-file inventory of the input (env CPM_FILE_INVENTORY=1, 12-02): one entry per residual file actually read, written as the tree
+/// fileInventory of the output. Why: every later step that samples the run (Millepede collision files, run-map sample, TF part tables,
+/// cosmics occupancy, drift-reference checks) can pick from one table made in the pass that reads every TF anyway.
+struct FileInventoryEntry {
+  std::string path;                                                               ///< the input file
+  long nTF = 0;                                                                   ///< TFs in the file (unbinnedResid entries)
+  long nTFRead = 0;                                                               ///< TFs read by this pass (inside the time window, not in a bad range)
+  uint32_t minOrbit = 0;                                                          ///< smallest / largest firstTForbit of the file's TFs
+  uint32_t maxOrbit = 0;
+  double tFirstMS = 0.;                                                           ///< start time of the first / last TF (orbit reset + orbit)
+  double tLastMS = 0.;
+  float refVD = 0.f;                                                              ///< stored drift reference of the file (records TPCVDriftRef)
+  float refT0 = 0.f;                                                              ///< stored TPCDriftTimeOffsetRef
+  std::array<long, o2::dataformats::GlobalTrackID::NSources> nTracksBySource{}; ///< tracks of the TFs read, per GlobalTrackID source
+  std::array<double, 4> multStackMean{};                                          ///< mean occupancy per stack IROC, OROC1-3 over those tracks
+};
+struct FileInventory {
+  bool on = false;
+  std::mutex mutex;
+  std::vector<FileInventoryEntry> entries;
+};
+FileInventory gFileInventory;
+
 void doFileProcessing(const int iThread,
                       const int nFileThreads,
                       const int maxTrackWorkers,
@@ -1667,6 +1690,21 @@ void doFileProcessing(const int iThread,
       fileDriftDt = driftNorm.vD0 * (driftNorm.t00 - refT0);
       LOGP(info, "[Thread{}] driftNorm: {} has vD {} cm/us, t0 {} us", iThread, fileName, refVD, refT0);
     }
+    // file inventory (CPM_FILE_INVENTORY): filled here and in the producer's TF loop, stored after the producer is joined
+    FileInventoryEntry inventory;
+    std::array<double, 4> inventoryMultSum{};
+    long inventoryMultN = 0;
+    if (gFileInventory.on) {
+      inventory.path = fileName;
+      inventory.nTF = nTFEntries;
+      auto* recordsTree = treeRecords->GetTree();
+      if (recordsTree->GetBranch("TPCVDriftRef") && recordsTree->GetBranch("TPCDriftTimeOffsetRef")) {
+        recordsTree->SetBranchAddress("TPCVDriftRef", &inventory.refVD);
+        recordsTree->SetBranchAddress("TPCDriftTimeOffsetRef", &inventory.refT0);
+        recordsTree->GetEntry(0);
+        recordsTree->ResetBranchAddresses();
+      }
+    }
 
     // Set timeStamp for processing, get this file's [min,max] orbit-derived time range, and find the
     // first TF entry actually inside the requested window -- all in one pass over the (already
@@ -1695,6 +1733,12 @@ void doFileProcessing(const int iThread,
           }
         }
       }
+    }
+    if (gFileInventory.on) {
+      inventory.minOrbit = minFirstOrbit;
+      inventory.maxOrbit = maxFirstOrbit;
+      inventory.tFirstMS = orbitResetTimeMS + minFirstOrbit * o2::constants::lhc::LHCOrbitMUS * 1.e-3;
+      inventory.tLastMS = orbitResetTimeMS + maxFirstOrbit * o2::constants::lhc::LHCOrbitMUS * 1.e-3;
     }
     // ---| Fail fast on files with zero overlap with the requested time window |---
     if (firstTFTime > 0) {
@@ -1798,6 +1842,9 @@ void doFileProcessing(const int iThread,
       TTree* residTree = treeUnbinnedResiduals->GetTree();
       for (const char* br : {"res.tgSlp", "res.channel", "trackInfo.multStack*",
                              "trackInfo.nExtDetResid", "trackInfo.filterFlag"}) {
+        if (gFileInventory.on && std::string_view(br) == "trackInfo.multStack*") {
+          continue; // the file inventory's mean occupancy per stack
+        }
         if ((clusterFlagMask != 0 || clusterBias.isActive()) && std::string_view(br) == "res.channel") {
           continue; // the TPC cluster flags (clusterFlagMask, the class of the cluster-bias correction) live in res.channel
         }
@@ -2083,6 +2130,18 @@ void doFileProcessing(const int iThread,
             }
           } else {
             ++nTFsRefNoObject;
+          }
+        }
+        if (gFileInventory.on) {
+          ++inventory.nTFRead;
+          for (const auto& track : **trackRefs) {
+            if (track.sourceId < inventory.nTracksBySource.size()) {
+              ++inventory.nTracksBySource[track.sourceId];
+            }
+            for (int stack = 0; stack < 4; ++stack) {
+              inventoryMultSum[stack] += track.getMultStack(stack);
+            }
+            ++inventoryMultN;
           }
         }
         pkg->trackRefsVec = **trackRefs;
@@ -2599,6 +2658,13 @@ void doFileProcessing(const int iThread,
     // just reclaiming the thread, not a real wait. Must happen before perfStats->Finish()/Print() below,
     // since perfStats is only ever touched by the producer thread.
     producerThread.join();
+    if (gFileInventory.on) {
+      for (int stack = 0; stack < 4; ++stack) {
+        inventory.multStackMean[stack] = inventoryMultN > 0 ? inventoryMultSum[stack] / inventoryMultN : 0.;
+      }
+      std::lock_guard<std::mutex> lock(gFileInventory.mutex);
+      gFileInventory.entries.push_back(std::move(inventory));
+    }
     if (driftNorm.on && !driftNorm.refObjs.empty()) {
       LOGP(info, "[Thread{}] driftNorm objects: {} has stored vD {}; {} TFs on another object's vD, {} TFs without an object (stored vD kept)",
            iThread, fileName, fileRefVD, nTFsRefRecovered, nTFsRefNoObject);
@@ -2697,6 +2763,9 @@ void staticMapCreatorCPM(std::string fileInput = "files.txt",
                                                                 // vdTable.txt). Empty (default): as stored. Optional 5th token "vD0 t00 bA bC
                                                                 // <objFile>": per-TF reference from the VDriftTgl object list (DriftNorm)
 {
+  if (const char* inventoryEnv = gSystem->Getenv("CPM_FILE_INVENTORY")) {
+    gFileInventory.on = std::string(inventoryEnv) == "1";
+  }
   LOGP(info, "TrackData::filterFlag {}, UnbinnedResid::rejected {}",
        HasFilterFlagMember<TrackData>::value ? "available" : "NOT available (old O2, cut skipped)",
        HasRejectedMember<UnbinnedResid>::value ? "available" : "NOT available (old O2, cut skipped)");
@@ -3508,6 +3577,34 @@ void staticMapCreatorCPM(std::string fileInput = "files.txt",
     tMetaData.Branch("lastTFTime", &lastTFTime);
     tMetaData.Fill();
     tMetaData.Write();
+  }
+
+  if (gFileInventory.on) {
+    outputfile->cd();
+    std::sort(gFileInventory.entries.begin(), gFileInventory.entries.end(), [](const auto& a, const auto& b) { return a.tFirstMS < b.tFirstMS; });
+    FileInventoryEntry entry;
+    TTree tInventory("fileInventory", "one entry per residual file read (CPM_FILE_INVENTORY)");
+    tInventory.Branch("path", &entry.path);
+    tInventory.Branch("nTF", &entry.nTF);
+    tInventory.Branch("nTFRead", &entry.nTFRead);
+    tInventory.Branch("minOrbit", &entry.minOrbit);
+    tInventory.Branch("maxOrbit", &entry.maxOrbit);
+    tInventory.Branch("tFirstMS", &entry.tFirstMS);
+    tInventory.Branch("tLastMS", &entry.tLastMS);
+    tInventory.Branch("refVD", &entry.refVD);
+    tInventory.Branch("refT0", &entry.refT0);
+    tInventory.Branch("nTracksBySource", entry.nTracksBySource.data(), fmt::format("nTracksBySource[{}]/L", entry.nTracksBySource.size()).c_str());
+    tInventory.Branch("multStackMean", entry.multStackMean.data(), "multStackMean[4]/D");
+    long nTracksAll = 0;
+    for (const auto& e : gFileInventory.entries) {
+      entry = e;
+      tInventory.Fill();
+      for (const auto n : e.nTracksBySource) {
+        nTracksAll += n;
+      }
+    }
+    tInventory.Write();
+    LOGP(info, "file inventory: {} files, {} tracks (CPM_FILE_INVENTORY)", gFileInventory.entries.size(), nTracksAll);
   }
 
   outputfile->Write();
