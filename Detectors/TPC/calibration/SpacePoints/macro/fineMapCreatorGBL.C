@@ -1582,6 +1582,21 @@ bool rotateTo(TrackParD& track, double alpha)
 class G4Eloss
 {
  public:
+  // public: ACLiC's dictionary of the macro needs the nested types
+  struct Segment {
+    int material;
+    double xRho; ///< [g/cm2]
+  };
+  struct UniformRegion {
+    float rMin = 0.f;
+    float rMax = 0.f;
+    float zMin = 0.f;
+    float zMax = 0.f;
+    std::atomic<bool> cached{false};
+    int material = -1;
+    double rho = 0.;
+  };
+
   /// main thread, geometry loaded (gGeoManager), before the fit threads start; null (with a message) on failure
   static std::unique_ptr<G4Eloss> create(const std::string& fileName, const o2::base::MatLayerCylSet* lut, int nThreads)
   {
@@ -1728,19 +1743,6 @@ class G4Eloss
   }
 
  private:
-  struct Segment {
-    int material;
-    double xRho; ///< [g/cm2]
-  };
-  struct UniformRegion {
-    float rMin = 0.f;
-    float rMax = 0.f;
-    float zMin = 0.f;
-    float zMax = 0.f;
-    std::atomic<bool> cached{false};
-    int material = -1;
-    double rho = 0.;
-  };
   G4Eloss() = default;
 
   static int curveOfPid(int pid)
