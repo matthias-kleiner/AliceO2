@@ -22,7 +22,8 @@
 ///   beyond the previous one is dropped);
 /// - clusters near the stack boundaries, on the first / last rows and at the sector edges (on the pad plane) stay in the fit with their
 ///   errors x ExcludedSigmaScale: they hardly pull the track, and their unbiased residuals are summed like the others;
-/// - reference: the ITS track propagated cluster to cluster with the PropagatorD (field map, LUT energy loss, the mass hypothesis of the
+/// - reference: the ITS track propagated cluster to cluster with the PropagatorD (field map, LUT energy loss or with env FINE_G4_DEDX the
+///   GEANT4 tables (G4Eloss), the mass hypothesis of the
 ///   tracking = the stored track's PID); one GBL point per cluster with the step Jacobian (helix in the mean local Bz, central
 ///   differences) and a thin scatterer every ScatterEvery points with the x/X0 of its steps (Highland with the PID's mass, the charge and
 ///   the momentum of the pass's seed, the log term of the whole track); the seed takes GBL's correction at the first cluster every
@@ -162,10 +163,14 @@
 
 #include "TFile.h"
 #include "TGeoManager.h"
+#include "TGeoMaterial.h"
+#include "TGeoVolume.h"
 #include "TGrid.h"
 #include "TH1D.h"
+#include "TKey.h"
 #include "TNamed.h"
 #include "TROOT.h"
+#include "TSpline.h"
 #include "TSystem.h"
 #include "TTree.h"
 #include "TTreeReader.h"
@@ -1566,6 +1571,272 @@ bool rotateTo(TrackParD& track, double alpha)
   return std::abs(std::remainder(alpha - track.getAlpha(), 2. * M_PI)) < 1e-12 || track.rotateParam(alpha);
 }
 
+/// GEANT4 energy loss of the reference (12-07, env FINE_G4_DEDX=<g4EmCalculatorCheck.root>, as O2Align AlignParams.g4DedxFile; a port of
+/// gblfit's G4ElossTable): the loss on each step of the reference from the GEANT4 dE/dx tables of the materials TGeo finds on the step's
+/// straight segment, instead of O2's silicon Bethe-Bloch on the material LUT. The scattering stays on the LUT x/X0. Measured on MC truth
+/// (ITS exit -> TPC entrance): GEANT4 tables +0.1 %, the LUT Bethe-Bloch -6.2 %.
+/// The table file: tree g4check (columns material, materialID) and one TSpline3 "g4dedx_<materialID>_<pdg>" per material and species,
+/// dE/dx [GeV / (g/cm2)] vs ln(beta gamma). Keyed here by the material NAME of the loaded geometry (ids = alphabetical order of its
+/// materials). Species e, mu, pi, K, p have their own curve, d / t / He3 / alpha take the pion's at their own beta gamma. Uniform LUT
+/// regions (one z and phi bin, e.g. the TPC gas) are walked once and then served from a cache. One TGeo navigator per fit thread.
+class G4Eloss
+{
+ public:
+  /// main thread, geometry loaded (gGeoManager), before the fit threads start; null (with a message) on failure
+  static std::unique_ptr<G4Eloss> create(const std::string& fileName, const o2::base::MatLayerCylSet* lut, int nThreads)
+  {
+    if (!gGeoManager) {
+      LOGP(error, "G4Eloss: no geometry loaded");
+      return nullptr;
+    }
+    std::unique_ptr<G4Eloss> table(new G4Eloss());
+    std::vector<std::string> names;
+    TIter next(gGeoManager->GetListOfMaterials());
+    while (auto* material = static_cast<TGeoMaterial*>(next())) {
+      names.emplace_back(material->GetName());
+    }
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    for (size_t i = 0; i < names.size(); ++i) {
+      table->mMaterialIds[names[i]] = static_cast<int>(i);
+    }
+    std::unique_ptr<TFile> file(TFile::Open(fileName.c_str()));
+    if (!file || file->IsZombie()) {
+      LOGP(error, "G4Eloss: cannot open {}", fileName);
+      return nullptr;
+    }
+    auto* tree = file->Get<TTree>("g4check");
+    if (!tree) {
+      LOGP(error, "G4Eloss: no tree g4check in {}", fileName);
+      return nullptr;
+    }
+    std::map<int, std::string> nameOfTableId;
+    std::string* name = nullptr;
+    int id = -1;
+    tree->SetBranchAddress("material", &name);
+    tree->SetBranchAddress("materialID", &id);
+    for (Long64_t i = 0; i < tree->GetEntries(); ++i) {
+      tree->GetEntry(i);
+      nameOfTableId.emplace(id, *name);
+    }
+    tree->ResetBranchAddresses();
+    int nCurves = 0;
+    int nNoName = 0;
+    int nNotInGeometry = 0;
+    for (auto* object : *file->GetListOfKeys()) {
+      auto* key = static_cast<TKey*>(object);
+      if (std::string(key->GetClassName()) != "TSpline3") {
+        continue;
+      }
+      int tableId = -1;
+      int pdg = 0;
+      if (std::sscanf(key->GetName(), "g4dedx_%d_%d", &tableId, &pdg) != 2) {
+        continue;
+      }
+      const auto tableName = nameOfTableId.find(tableId);
+      if (tableName == nameOfTableId.end()) {
+        ++nNoName;
+        continue;
+      }
+      const auto material = table->mMaterialIds.find(tableName->second);
+      if (material == table->mMaterialIds.end()) {
+        ++nNotInGeometry;
+        continue;
+      }
+      auto* spline = dynamic_cast<TSpline3*>(key->ReadObj());
+      if (!spline) {
+        continue;
+      }
+      table->mLnBgMin = nCurves == 0 ? spline->GetXmin() : std::min(table->mLnBgMin, spline->GetXmin());
+      table->mLnBgMax = nCurves == 0 ? spline->GetXmax() : std::max(table->mLnBgMax, spline->GetXmax());
+      table->mSplines[{material->second, std::abs(pdg)}] = std::unique_ptr<TSpline3>(spline);
+      ++nCurves;
+    }
+    if (lut) {
+      for (int i = 0; i < lut->getNLayers(); ++i) {
+        const auto& layer = lut->getLayer(i);
+        if (layer.getNZBins() == 1 && layer.getNPhiBins() == 1) {
+          auto region = std::make_unique<UniformRegion>();
+          region->rMin = layer.getRMin();
+          region->rMax = layer.getRMax();
+          region->zMin = layer.getZMin();
+          region->zMax = layer.getZMax();
+          table->mUniform.push_back(std::move(region));
+        }
+      }
+    }
+    LOGP(info, "G4Eloss: {} (material, species) dE/dx curves from {} (ln(beta gamma) {:.2f} - {:.2f}; {} without a material name, {} materials "
+               "not in this geometry), {} materials in the geometry, {} uniform LUT regions, TGeo navigation for {} threads",
+         nCurves, fileName, table->mLnBgMin, table->mLnBgMax, nNoName, nNotInGeometry, names.size(), table->mUniform.size(), nThreads);
+    if (nCurves == 0) {
+      return nullptr;
+    }
+    gGeoManager->SetMaxThreads(std::max(1, nThreads));
+    gGeoManager->AddNavigator(); // the calling thread: SetMaxThreads dropped the navigators that existed
+    return table;
+  }
+
+  /// once in every thread that propagates with the table
+  static void registerThread()
+  {
+    thread_local bool registered = false;
+    if (!registered && gGeoManager) {
+      gGeoManager->AddNavigator();
+      registered = true;
+    }
+  }
+
+  /// energy lost [GeV] on the straight segment p0 -> p1 [cm, global] by species pid (O2 PID index) at beta gamma bg; < 0 if a material on
+  /// the way has no curve (the caller falls back to the LUT)
+  double energyLoss(const std::array<double, 3>& p0, const std::array<double, 3>& p1, int pid, double bg) const
+  {
+    thread_local std::vector<Segment> segments;
+    const int absPdg = curveOfPid(pid);
+    const double r0 = std::hypot(p0[0], p0[1]);
+    const double r1 = std::hypot(p1[0], p1[1]);
+    const double length = std::sqrt((p1[0] - p0[0]) * (p1[0] - p0[0]) + (p1[1] - p0[1]) * (p1[1] - p0[1]) + (p1[2] - p0[2]) * (p1[2] - p0[2]));
+    UniformRegion* region = nullptr;
+    for (const auto& candidate : mUniform) {
+      if (r0 >= candidate->rMin && r0 <= candidate->rMax && r1 >= candidate->rMin && r1 <= candidate->rMax && p0[2] >= candidate->zMin &&
+          p0[2] <= candidate->zMax && p1[2] >= candidate->zMin && p1[2] <= candidate->zMax) {
+        region = candidate.get();
+        break;
+      }
+    }
+    if (region && region->cached.load(std::memory_order_acquire)) {
+      const double d = dedx(region->material, absPdg, bg);
+      return d < 0. ? -1. : d * region->rho * length;
+    }
+    walk(p0, p1, length, segments);
+    if (region && segments.size() == 1 && length > 1e-6) { // one material over a whole step inside the region: confirmed uniform
+      std::lock_guard<std::mutex> lock(mConfirmMutex);
+      if (!region->cached.load(std::memory_order_relaxed)) {
+        region->material = segments[0].material;
+        region->rho = segments[0].xRho / length;
+        region->cached.store(true, std::memory_order_release);
+      }
+    }
+    double loss = 0.;
+    for (const auto& segment : segments) {
+      const double d = dedx(segment.material, absPdg, bg);
+      if (d < 0.) {
+        return -1.;
+      }
+      loss += d * segment.xRho;
+    }
+    return loss;
+  }
+
+ private:
+  struct Segment {
+    int material;
+    double xRho; ///< [g/cm2]
+  };
+  struct UniformRegion {
+    float rMin = 0.f;
+    float rMax = 0.f;
+    float zMin = 0.f;
+    float zMax = 0.f;
+    std::atomic<bool> cached{false};
+    int material = -1;
+    double rho = 0.;
+  };
+  G4Eloss() = default;
+
+  static int curveOfPid(int pid)
+  {
+    switch (pid) {
+      case o2::track::PID::Electron:
+        return 11;
+      case o2::track::PID::Muon:
+        return 13;
+      case o2::track::PID::Kaon:
+        return 321;
+      case o2::track::PID::Proton:
+        return 2212;
+      default:
+        return 211;
+    }
+  }
+
+  double dedx(int material, int absPdg, double bg) const
+  {
+    const auto it = mSplines.find({material, absPdg});
+    if (it == mSplines.end() || bg <= 0.) {
+      return -1.;
+    }
+    return it->second->Eval(std::clamp(std::log(bg), mLnBgMin, mLnBgMax));
+  }
+
+  void walk(const std::array<double, 3>& p0, const std::array<double, 3>& p1, double length, std::vector<Segment>& segments) const
+  {
+    segments.clear();
+    // legs shorter than 10 um carry no direction (float-coincident end points made TGeoPcon::DistFromInside recurse)
+    if (length <= 1e-3) {
+      return;
+    }
+    gGeoManager->InitTrack(p0[0], p0[1], p0[2], (p1[0] - p0[0]) / length, (p1[1] - p0[1]) / length, (p1[2] - p0[2]) / length);
+    double travelled = 0.;
+    for (int guard = 0; !gGeoManager->IsOutside() && travelled < length - 1e-5 && guard < 200000; ++guard) {
+      TGeoVolume* volume = gGeoManager->GetCurrentVolume();
+      TGeoMaterial* material = volume ? volume->GetMaterial() : nullptr; // the material of the step about to be taken
+      gGeoManager->FindNextBoundaryAndStep(length - travelled, kFALSE);
+      const double step = std::min(gGeoManager->GetStep(), length - travelled);
+      if (step > 1e-7 && material && material->GetDensity() > 0. && material->GetZ() > 0.5 && material->GetA() > 0.) {
+        const auto id = mMaterialIds.find(material->GetName());
+        segments.push_back({id == mMaterialIds.end() ? -1 : id->second, material->GetDensity() * step});
+      }
+      travelled += step;
+    }
+  }
+
+  std::map<std::string, int, std::less<>> mMaterialIds;
+  std::map<std::pair<int, int>, std::unique_ptr<TSpline3>> mSplines; ///< (material id, |pdg|) -> dE/dx vs ln(beta gamma)
+  double mLnBgMin = 0.;
+  double mLnBgMax = 0.;
+  std::vector<std::unique_ptr<UniformRegion>> mUniform;
+  mutable std::mutex mConfirmMutex; ///< first confirmation of a uniform region's material (once per region)
+};
+std::unique_ptr<G4Eloss> gG4Eloss; ///< env FINE_G4_DEDX: set in the main function before the fit threads start
+
+/// the reference's propagation to x: O2's PropagatorD with the LUT energy loss, or (FINE_G4_DEDX) steps of at most maxStep in x without
+/// material and the GEANT4 loss on each step's straight segment (the LUT loss where a material on the step has no curve)
+bool propagateReference(TrackParD& track, double x, double maxSnp, double maxStep = 2.)
+{
+  auto* propagator = o2::base::PropagatorD::Instance();
+  if (!gG4Eloss) {
+    return propagator->PropagateToXBxByBz(track, x, maxSnp, maxStep, MatCorrType::USEMatCorrLUT);
+  }
+  double dx = x - track.getX();
+  const double direction = dx > 0. ? 1. : -1.;
+  while (std::abs(dx) > 1e-6) {
+    const auto start = track.getXYZGlo();
+    const double stepX = std::abs(dx) > maxStep ? track.getX() + direction * maxStep : x;
+    if (!propagator->PropagateToXBxByBz(track, stepX, maxSnp, maxStep, MatCorrType::USEMatCorrNONE)) {
+      return false;
+    }
+    const auto end = track.getXYZGlo();
+    // the motion is towards +x: forward loses energy, backward gains it
+    const double momentum = track.getP();
+    const double mass = track.getPID().getMass();
+    const double loss = gG4Eloss->energyLoss({start.X(), start.Y(), start.Z()}, {end.X(), end.Y(), end.Z()}, track.getPID().getID(), momentum / mass);
+    if (loss >= 0.) {
+      const double energy = std::sqrt(momentum * momentum + mass * mass) - direction * loss;
+      if (energy <= mass) {
+        return false;
+      }
+      track.setQ2Pt(track.getQ2Pt() * momentum / std::sqrt(energy * energy - mass * mass));
+    } else {
+      const auto budget = propagator->getMatBudget(MatCorrType::USEMatCorrLUT, start, end);
+      if (!track.correctForELoss(-direction * budget.length * budget.meanRho)) {
+        return false;
+      }
+    }
+    dx = x - track.getX();
+  }
+  return true;
+}
+
 /// d(GBL parameters at the plane x of frame alpha) / d(those of from): the helix in the uniform bz, central differences (TrackParD
 /// computes in double precision)
 bool stepJacobian(const TrackParD& from, double alpha, double x, double bz, Eigen::Matrix<double, 5, 5>& jacobian)
@@ -1833,7 +2104,7 @@ bool fitTrack(std::vector<Cluster>& clusters, TrackParD seed, FitResult& result,
         continue;
       }
       TrackParD next = state;
-      if (!rotateTo(next, clusters[index].alpha) || !propagator->PropagateToXBxByBz(next, clusters[index].x, 0.999, 2., MatCorrType::USEMatCorrLUT) ||
+      if (!rotateTo(next, clusters[index].alpha) || !propagateReference(next, clusters[index].x, 0.999) ||
           std::abs(next.getSnp()) > MaxSnp) {
         continue;
       }
@@ -2699,7 +2970,7 @@ void processTrack(const TFTask& task, size_t trackIndex, const FitContext& conte
                  itsTrack.getAbsCharge(), itsTrack.getPID());
   FitResult fit;
   if (!rotateTo(seed, clusters.front().alpha) ||
-      !o2::base::PropagatorD::Instance()->PropagateToXBxByBz(seed, clusters.front().x, 0.999, 2., MatCorrType::USEMatCorrLUT) ||
+      !propagateReference(seed, clusters.front().x, 0.999) ||
       !fitTrack(clusters, seed, fit, context.edgeFit.table || context.edgeFit.centre || context.edgeFit.pads > 0. ? &context.edgeFit : nullptr)) {
     ++counters[FitFailed];
     return;
@@ -3354,6 +3625,9 @@ long runPass(const std::vector<const TFInfo*>& passTFs, const std::vector<std::s
   std::array<std::atomic<long>, NCounters> counters{};
   TFQueue queue;
   auto worker = [&]() {
+    if (gG4Eloss) {
+      G4Eloss::registerThread();
+    }
     std::vector<Contribution> batch;
     batch.reserve(SumsBatchSize);
     std::vector<Cluster> clusters;
@@ -3733,6 +4007,22 @@ void fineMapCreatorGBL(std::string fileInput = "files.txt",                     
          itsInFit > 1 ? " and the primary vertex" : "", isMC ? "ideal (MC)" : "aligned", isMC ? "" : " from " + geometryPath,
          fitSlopes ? "fitted track" : "reference", KinkTailPull);
   }
+  // env FINE_G4_DEDX=<g4EmCalculatorCheck.root> (12-07): the reference's energy loss from the GEANT4 tables (G4Eloss); the TPC-only fit loads
+  // the geometry here (MC the ideal one, data the aligned one, as the ITS sensor frames above)
+  if (const char* g4File = gSystem->Getenv("FINE_G4_DEDX"); g4File && *g4File) {
+    if (!gGeoManager) {
+      if (isMC) {
+        ccdb.getForTimeStamp<TGeoManager>("GLO/Config/Geometry", IdealGeometryTimeStamp);
+      } else {
+        ccdb.getSpecific<TGeoManager>(geometryPath, midRunTime);
+      }
+    }
+    gG4Eloss = G4Eloss::create(g4File, matLut, nThreads);
+    if (!gG4Eloss) {
+      LOGP(fatal, "FINE_G4_DEDX {}: cannot set up the GEANT4 energy loss", g4File);
+    }
+  }
+  LOGP(info, "reference energy loss: {}", gG4Eloss ? "GEANT4 dE/dx tables per TGeo step (FINE_G4_DEDX)" : "O2 silicon Bethe-Bloch on the material LUT");
   long nTFsNoIDC = 0;
   for (auto& tf : tfs) {
     if (baseCorrection.derivative && tf.hasIDC) {
