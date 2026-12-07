@@ -244,6 +244,36 @@ gbl::Matrix5d toGBLOrder(const gbl::Matrix5d& jacALICE)
   }
   return jacGBL;
 }
+
+/// d(q/p)/d(q/pt) and d(q/p)/d(tgl) at the state (q2pt, tgl), q/p = q/pt / sqrt(1 + tgl^2)
+std::pair<double, double> getQPDerivatives(double q2pt, double tgl)
+{
+  const double s = 1. + tgl * tgl;
+  const double a = 1. / std::sqrt(s);
+  return {a, -q2pt * tgl * a / s};
+}
+
+/// GBL jacobian (GBL order) with q/p instead of q/pt as the curvature parameter: D(to) J D(from)^-1,
+/// D = d(q/p, snp, tgl, Y, Z) / d(q/pt, snp, tgl, Y, Z) evaluated at the reference states at both ends of the step
+gbl::Matrix5d toCurvQP(const gbl::Matrix5d& jacGBL, const TrackD& from, const TrackD& to)
+{
+  gbl::Matrix5d dTo = gbl::Matrix5d::Identity();
+  gbl::Matrix5d dFromInv = gbl::Matrix5d::Identity();
+  const auto [aTo, bTo] = getQPDerivatives(to.getQ2Pt(), to.getTgl());
+  dTo(0, 0) = aTo;
+  dTo(0, 2) = bTo;
+  const auto [aFrom, bFrom] = getQPDerivatives(from.getQ2Pt(), from.getTgl());
+  dFromInv(0, 0) = 1. / aFrom;
+  dFromInv(0, 2) = -bFrom / aFrom;
+  return dTo * jacGBL * dFromInv;
+}
+
+/// the fitted correction of q/pt from those of the GBL curvature parameter q/p and of tgl, at the reference state (q2pt, tgl)
+double toQ2PtCorrection(double dqp, double dtgl, double q2pt, double tgl)
+{
+  const auto [a, b] = getQPDerivatives(q2pt, tgl);
+  return (dqp - b * dtgl) / a;
+}
 } // namespace
 
 class AlignmentSpec final : public Task
@@ -374,6 +404,9 @@ class AlignmentSpec final : public Task
   // fit the constructed trajectory and store it to gblTraj if the Mille data is requested
   // fitDone (if not null) is set if the fit itself succeeded, fitOut is then filled also for the tracks rejected by the chi2 cut
   bool fitGBLTrajectory(gbl::GblTrajectory& traj, float kfChi2Ndf, std::vector<gbl::GblTrajectory>& gblTraj, FitInfo& fitOut, GBLStat& gblStat, bool* fitDone = nullptr);
+  // the GBL curvature parameter is q/p with field: GBL keeps its curvature parameter continuous across a scatterer, with q/p a kink in tgl
+  // changes q/pt at fixed |p|, as the scattering does (with q/pt it cannot); without field there is no curvature parameter
+  bool useCurvQP() const { return !mFieldOFF; }
 
   // debug output of the randomly selected tracks (Params::debugTracksFraction)
   bool selectForDebug();
@@ -1720,6 +1753,7 @@ bool AlignmentSpec::fillGBLPoints(Track& resTrack, int ipStart, bool skipFirstMe
       // numerically calculates the transport jacobian from prev. point to this point
       // then we actually do the step to the point and accumulate the material
       auto stepTo = [&](double xTo, double alphaTo, float& msErrOut, bool invertFirst) -> bool {
+        const TrackD trkFrom = wTrk; // the jacobian is wrt the parameters before the eventual inversion
         if (!getTransportJacobian(wTrk, xTo, alphaTo, jacALICE, err, invertFirst, eLossSign)) {
           ++gblStat.failedProp;
           return false;
@@ -1736,6 +1770,9 @@ bool AlignmentSpec::fillGBLPoints(Track& resTrack, int ipStart, bool skipFirstMe
         }
         msErrOut = getMSAngle(wTrk, lt.getX2X0(), mMSLogX2X0);
         jacGBL = toGBLOrder(jacALICE);
+        if (useCurvQP()) {
+          jacGBL = toCurvQP(jacGBL, trkFrom, wTrk);
+        }
         return true;
       };
       // a step spanning a wide radial gap with significant crossed material (e.g. the ITS-TPC
@@ -2307,6 +2344,9 @@ void AlignmentSpec::writeDbgTrack(const Track& resTrack, bool composed, bool acc
   toFloat(resTrack.inputPar, dt.inputPar);
   toFloat(resTrack.kfInnerPar, dt.kfInnerPar);
   std::copy(refCorr.begin(), refCorr.end(), dt.gblRefCorr);
+  if (useCurvQP()) { // GBL's curvature parameter is q/p: the q/pt correction from those of q/p and tgl at the reference state
+    dt.gblRefCorr[0] = static_cast<float>(toQ2PtCorrection(refCorr[0], refCorr[2], trk.getQ2Pt(), trk.getTgl()));
+  }
   dt.points = std::move(dbgPoints);
   (*mDBGOut) << "gbltrack"
              << "t=" << dt
