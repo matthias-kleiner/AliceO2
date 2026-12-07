@@ -35,6 +35,7 @@
 #endif
 #include "ReconstructionDataFormats/TrackUtils.h"
 #include "ClusterBiasCorrection.h"
+#include "G4Eloss.h"
 
 #include <TFile.h>
 #include <TTree.h>
@@ -120,6 +121,10 @@ bool isRejectedResidual(const T& t)
 using namespace o2::tpc;
 using GID = o2::dataformats::GlobalTrackID;
 namespace fs = std::filesystem;
+
+/// env CPM_G4_DEDX=<g4EmCalculatorCheck.root>: the reference track's energy loss from the GEANT4 dE/dx tables (G4Eloss.h) instead of O2's
+/// silicon Bethe-Bloch on the material LUT; set in the main function before the file threads start. Unset: as before
+std::unique_ptr<o2::tpc::g4_eloss::G4Eloss> gG4Eloss;
 
 constexpr int NSectors = SECTORSPERSIDE * SIDES;
 constexpr int NRows = Mapper::PADROWS;
@@ -1455,6 +1460,9 @@ void doFileProcessing(const int iThread,
     }
   }
   LOGP(info, "[Thread_{}] Using {} track-worker thread(s) for the track loop", iThread, nTrackWorkers);
+  if (gG4Eloss) {
+    o2::tpc::g4_eloss::G4Eloss::registerThread(); // the file thread propagates its tracks itself (one track worker)
+  }
   std::vector<Vec3d> clsPosWorker(nTrackWorkers);
   // Per-worker scratch: this track's position at the current row.
   std::vector<Vec3d> trackPosAtRow_worker(nTrackWorkers);
@@ -2204,9 +2212,15 @@ void doFileProcessing(const int iThread,
         if (useReferenceCov) {
           trkCov = trk.par;
         }
+        auto propagateParameters = [&](float x) -> bool {
+          if (gG4Eloss) {
+            return o2::tpc::g4_eloss::propagateToX<float>(*gG4Eloss, trkPar, x, 0.99f, 2.f);
+          }
+          return propagator->PropagateToXBxByBz(trkPar, x, 0.99, 2., o2::base::Propagator::MatCorrType::USEMatCorrLUT);
+        };
         auto propagateReference = [&](float x) -> bool {
           if (!useReferenceCov) {
-            return propagator->PropagateToXBxByBz(trkPar, x, 0.99, 2., o2::base::Propagator::MatCorrType::USEMatCorrLUT);
+            return propagateParameters(x);
           }
           const bool ok = propagator->PropagateToXBxByBz(trkCov, x, 0.99, 2., o2::base::Propagator::MatCorrType::USEMatCorrLUT);
           trkPar = trkCov;
@@ -2416,8 +2430,8 @@ void doFileProcessing(const int iThread,
             const auto& voxRes = voxelResults[sec][trackResiduals.getGlbVoxBin(bvox)]; // bvox: z,y,x
             float DX_input_map = voxRes.D[TrackResiduals::ResX];
 
-            propagator->PropagateToXBxByBz(trkPar, xPos - DX_input_map, 0.99, 2., o2::base::Propagator::MatCorrType::USEMatCorrLUT); // USEMatCorrTGeo, USEMatCorrLUT, USEMatCorrNONE
-            float DZdist = (zPos - trkPar.getZ());                                                                                   // distortion
+            propagateParameters(xPos - DX_input_map);
+            float DZdist = (zPos - trkPar.getZ()); // distortion
             // accumulate Z sum (shared across threads for this voxel, guarded by vox.mtx) and increment counter
             vox.residualsAll[2] += DZdist;
             vox.counterZAll++;
@@ -2429,8 +2443,8 @@ void doFileProcessing(const int iThread,
             // checking it here both under- and over-fires relative to residualsAll[0]'s real validity).
             if (vox.counterNP > MinDxSamplesForZCorr || vox.counterPP > MinDxSamplesForZCorr || vox.counterNN > MinDxSamplesForZCorr) {
               float DXrollingaverage = vox.residualsAll[0];
-              propagator->PropagateToXBxByBz(trkPar, xPos - DXrollingaverage, 0.99, 2., o2::base::Propagator::MatCorrType::USEMatCorrLUT); // USEMatCorrTGeo, USEMatCorrLUT, USEMatCorrNONE
-              float DZdist = (zPos - trkPar.getZ());                                                                                       // distortion
+              propagateParameters(xPos - DXrollingaverage);
+              float DZdist = (zPos - trkPar.getZ()); // distortion
               vox.residualsAll[2] += DZdist;
               vox.counterZAll++;
             }
@@ -2866,6 +2880,20 @@ void staticMapCreatorCPM(std::string fileInput = "files.txt",
   }
   int nFileThreads = nThreads;
   LOGP(info, "Using {} threads for processing", nFileThreads);
+  if (const char* g4File = gSystem->Getenv("CPM_G4_DEDX"); g4File && *g4File) {
+    // the track workers (one file or one file thread) are started anew for every TF: TGeo would run out of thread slots
+    if ((nFileThreads == 1 || fileList.size() == 1) && maxTrackWorkers != 1) {
+      LOGP(fatal, "CPM_G4_DEDX needs one track worker per file thread (several files and nThreads > 1, or maxTrackWorkers = 1)");
+    }
+    if (slopeWeightMode == 1) {
+      LOGP(fatal, "CPM_G4_DEDX: not available for the reference with covariance (slopeWeightMode 1)");
+    }
+    gG4Eloss = o2::tpc::g4_eloss::G4Eloss::create(g4File, matLut, nFileThreads);
+    if (!gG4Eloss) {
+      LOGP(fatal, "CPM_G4_DEDX {}: cannot set up the GEANT4 energy loss", g4File);
+    }
+  }
+  LOGP(info, "reference energy loss: {}", gG4Eloss ? "GEANT4 dE/dx tables per TGeo step (CPM_G4_DEDX)" : "O2 silicon Bethe-Bloch on the material LUT");
 
   // Set up binning
   const auto z2xBins = o2::RangeTokenizer::tokenize<float>(z2xBinning);
