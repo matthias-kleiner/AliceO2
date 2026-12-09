@@ -3108,7 +3108,7 @@ void processTrack(const TFTask& task, size_t trackIndex, const FitContext& conte
       cluster.excluded = cluster.flagged || isExcludedFromFit(cluster.row, context.edgeWeightByTruth && std::isfinite(cluster.yTrue) ? cluster.yTrue : cluster.padY, *context.geometry);
     }
     // (12-09) FINE_EDGE_SERIES_OUT: the hot-spot rows out of the fit (measured |u| >= the threshold), decided once
-    if (context.edgeSeries && context.edgeSeries->outRows[cluster.row]) {
+    if (context.edgeSeries && cluster.row >= 0 && cluster.row < NRows && context.edgeSeries->outRows[cluster.row]) {
       cluster.spotOut = std::abs(cluster.padY) >= context.edgeSeries->outUMin * cluster.xNominal * std::tan(10. * M_PI / 180.);
     }
     nFitClusters += !cluster.excluded && !cluster.removed && !cluster.spotOut;
