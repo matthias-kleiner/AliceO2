@@ -143,6 +143,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -1893,6 +1894,8 @@ struct Cluster {
   double sigmaY = 0.;    ///< the cluster's own error
   double sigmaZ = 0.;
   double fineCorrection[3] = {0., 0., 0.}; ///< TPC: the fineMapInput correction subtracted from (x, y, z)
+  double edgeTermDx = 0.;                  ///< (12-09) TPC: what the edge term subtracted from x [cm] (FINE_EDGE_SERIES adds it back)
+  double edgeTermDy = 0.;                  ///< (12-09) TPC: what the edge term subtracted from y [cm]
   // edge tree only
   int flags = 0;                                           ///< TPC cluster flags (UnbinnedResid::channel)
   double xNominal = 0.;                                    ///< the row's x
@@ -2379,6 +2382,127 @@ enum Counter { Selected,
                CentreRiderClusters,
                NCounters };
 
+/// (12-09) env FINE_EDGE_SERIES="<stepOrbits>[,<clip cm>[,<flag mask>[,<window index>]]]": the sector-edge dipole series of o2_macros
+/// gsi/edgedipole/edgeSeries.C (mode 1) from this pass's tracks, written to <output stem>.edgeSums.root in edgeSeries.C's format (tree edgeSums:
+/// step, orbitMin, nTF, win, n / s1 / s2 per cell; edgeDipole.C reads it): per step of stepOrbits orbits (the TF's first orbit = CTPLumi orbit - 1)
+/// and cell (sector x edge (u < 0 / u > 0) x |u| band (0.1 wide, 10 = 1.0-1.1) x row group (env EDGE_ROWGROUPS, default rows 0-4, 5-19, 20-35,
+/// 36-62, 63-96)) the sums n, sum r, sum r^2 [cm] of r = the cluster's unbiased residual in y + what the edge term subtracted from it (dY - tgSlp dX):
+/// the full sector-edge displacement against a track fitted to edge-corrected clusters (the hotspot clusters pull the track only by what the
+/// edge table misses). Every TPC cluster of the fit with a residual, also the fit's outliers and those above the unbiased-pull cut (a fast swing
+/// the table misses must not be cut away); u = the unbiased track position on the pad plane / (row x tan 10 deg), |tgSlp| < 0.5 (reference),
+/// (cluster flags & mask) == 0 (default 0x19, as edgeSeries.C), |r| < clip (default 2 cm = the 20 mm cut of the 0.25-s series).
+struct EdgeSeriesSums {
+  static constexpr int NEdge = 2, NBand = 11, NGroup = 5, NCell = NSectors * NEdge * NBand * NGroup;
+  static constexpr double UMax = 1.1, BandWidth = 0.1;
+  int stepOrbits = 2812;
+  double clip = 2.;
+  int flagMask = 0x19;
+  int window = -1;
+  std::string rowGroups = "0-4,5-19,20-35,36-62,63-96";
+  std::array<int, NRows> groupOfRow{};
+  struct Acc {
+    std::vector<int> n = std::vector<int>(NCell, 0);
+    std::vector<double> s1 = std::vector<double>(NCell, 0.);
+    std::vector<double> s2 = std::vector<double>(NCell, 0.);
+  };
+  std::map<long, Acc> steps;
+  std::mutex mutex;
+  long nClusters = 0;
+
+  static int cell(int sector, int edge, int band, int group) { return ((sector * NEdge + edge) * NBand + band) * NGroup + group; }
+
+  bool parse(const std::string& spec, const char* groups)
+  {
+    std::vector<std::string> tokens;
+    std::stringstream ss(spec);
+    for (std::string token; std::getline(ss, token, ',');) {
+      tokens.push_back(token);
+    }
+    if (tokens.empty() || tokens.size() > 4) {
+      return false;
+    }
+    stepOrbits = std::stoi(tokens[0]);
+    clip = tokens.size() > 1 ? std::stod(tokens[1]) : clip;
+    flagMask = tokens.size() > 2 ? int(std::stol(tokens[2], nullptr, 0)) : flagMask;
+    window = tokens.size() > 3 ? std::stoi(tokens[3]) : window;
+    if (groups && *groups) {
+      rowGroups = groups;
+    }
+    groupOfRow.fill(-1);
+    std::stringstream gs(rowGroups);
+    int g = 0;
+    for (std::string item; std::getline(gs, item, ','); ++g) {
+      int lo = -1, hi = -1;
+      if (g >= NGroup || sscanf(item.c_str(), "%d-%d", &lo, &hi) != 2 || lo < 0 || hi < lo || hi > 96) {
+        return false;
+      }
+      for (int row = lo; row <= hi; ++row) {
+        if (groupOfRow[row] >= 0) {
+          return false;
+        }
+        groupOfRow[row] = g;
+      }
+    }
+    return g == NGroup && stepOrbits > 0 && clip > 0.;
+  }
+
+  void add(long step, const std::vector<std::pair<int, double>>& entries)
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto& acc = steps[step];
+    for (const auto& [c, r] : entries) {
+      acc.n[c]++;
+      acc.s1[c] += r;
+      acc.s2[c] += r * r;
+    }
+    nClusters += entries.size();
+  }
+
+  /// tree edgeSums as edgeSeries.C; nTF and orbitMin of a step from the selected TFs (CTPLumi orbits), also steps without a cluster
+  void write(const std::string& fileName, const std::vector<uint32_t>& orbits)
+  {
+    std::map<long, std::pair<int, unsigned int>> tfs; // step -> (TFs, first orbit)
+    for (const auto orbit : orbits) {
+      if (orbit == 0) {
+        continue;
+      }
+      auto& t = tfs.try_emplace(long((orbit - 1) / stepOrbits), 0, 0xffffffffu).first->second;
+      t.first++;
+      t.second = std::min(t.second, orbit - 1);
+    }
+    TFile output(fileName.c_str(), "recreate");
+    TTree tree("edgeSums", "per step and cell (sector x edge x band x row group): n, sum, sum2 of the fine pass's unbiased dy + edge term (cm)");
+    tree.GetUserInfo()->Add(new TNamed("rowGroups", rowGroups.c_str()));
+    tree.GetUserInfo()->Add(new TNamed("source", fmt::format("fineMapCreatorGBL.C FINE_EDGE_SERIES stepOrbits {} clip {} cm flagMask {:#x}", stepOrbits, clip, flagMask).c_str()));
+    long step = 0;
+    unsigned int orbitMin = 0;
+    int nTF = 0;
+    int win = window;
+    Acc empty;
+    tree.Branch("step", &step);
+    tree.Branch("orbitMin", &orbitMin);
+    tree.Branch("nTF", &nTF);
+    tree.Branch("win", &win);
+    Acc out;
+    tree.Branch("n", out.n.data(), Form("n[%d]/I", NCell));
+    tree.Branch("s1", out.s1.data(), Form("s1[%d]/D", NCell));
+    tree.Branch("s2", out.s2.data(), Form("s2[%d]/D", NCell));
+    for (const auto& [k, t] : tfs) {
+      step = k;
+      nTF = t.first;
+      orbitMin = t.second;
+      const auto it = steps.find(k);
+      const Acc& a = it == steps.end() ? empty : it->second;
+      std::copy(a.n.begin(), a.n.end(), out.n.begin());
+      std::copy(a.s1.begin(), a.s1.end(), out.s1.begin());
+      std::copy(a.s2.begin(), a.s2.end(), out.s2.begin());
+      tree.Fill();
+    }
+    tree.Write();
+    LOGP(info, "edge series: {} clusters in {} steps of {} orbits ({} with clusters) -> {}", nClusters, tfs.size(), stepOrbits, steps.size(), fileName);
+  }
+};
+
 /// what the fit threads share read-only
 struct FitContext {
   GID::mask_t sources;
@@ -2410,6 +2534,7 @@ struct FitContext {
   double skipEdgePads = SkipEdgePads;                                         ///< residuals within this many pads of the edge not summed
   EdgeFitCorrection edgeFit;                                                  ///< edgeBiasInFit: the table on the clusters inside the fit
   bool truthClusters = false;                                                 ///< test: the TPC clusters at the MC truth + noise
+  EdgeSeriesSums* edgeSeries = nullptr;                                       ///< (12-09) FINE_EDGE_SERIES: the per-step edge sums (own lock)
   double edgeRemovePads = 0.;                                                 ///< test: clusters within this many pads of the edge (truth) out of the fit
   bool edgeWeightByTruth = false;                                             ///< test: the de-weighting within EdgePads decided at the truth
   bool edgeByPred = false;                                                    ///< edge cut, y/x bin and table lookup by the track without the cluster
@@ -2929,7 +3054,11 @@ void processTrack(const TFTask& task, size_t trackIndex, const FitContext& conte
       cluster.z = z;
     }
     if (context.edgeTerm) {
+      const double xBefore = cluster.x;
+      const double yBefore = cluster.y;
       context.edgeTerm->apply(cluster.sector, cluster.row, cluster.xNominal, edgeScales, cluster.x, cluster.y, cluster.z);
+      cluster.edgeTermDx = xBefore - cluster.x;
+      cluster.edgeTermDy = yBefore - cluster.y;
     }
     if (context.fineMap) {
       const double measuredPosition[3] = {cluster.xNominal, cluster.padY, cluster.z0};
@@ -3038,10 +3167,35 @@ void processTrack(const TFTask& task, size_t trackIndex, const FitContext& conte
       edgeRecords[fit.active[point]].status = status;
     }
   };
+  // (12-09) FINE_EDGE_SERIES: this track's entries (cell, r [cm]), added to the step of its TF after the loop
+  std::vector<std::pair<int, double>> seriesEntries;
+  const bool series = context.edgeSeries && task.info->orbit > 0;
   for (size_t point = 0; point < fit.active.size(); ++point) {
     const auto& cluster = clusters[fit.active[point]];
     if (cluster.type != Cluster::TPC) {
       continue;
+    }
+    if (series) {
+      const auto& es = *context.edgeSeries;
+      const int group = cluster.row < NRows ? es.groupOfRow[cluster.row] : -1;
+      const double snpRef = fit.reference[point].getSnp();
+      const double tgSlpRef = snpRef / std::sqrt(std::max(1e-6, (1. - snpRef) * (1. + snpRef)));
+      unsigned int numDataES = 0;
+      if (group >= 0 && std::abs(tgSlpRef) < 0.5 && !(cluster.flags & es.flagMask) &&
+          fit.trajectory->getMeasResults(point + 1, numDataES, residuals, measurementErrors, residualErrors, downWeights) == 0 && numDataES >= 1) {
+        const double fitError2 = measurementErrors(0) * measurementErrors(0);
+        const double residualError2 = residualErrors(0) * residualErrors(0);
+        if (residualError2 > 1e-4 * fitError2) {
+          const double unbiasedY = residuals(0) * fitError2 / residualError2;
+          const double predPadYES = cluster.padY + (cluster.y - unbiasedY) - cluster.yUncorrected;
+          const double u = predPadYES / (cluster.xNominal * std::tan(10. * M_PI / 180.));
+          const double r = unbiasedY + cluster.edgeTermDy - tgSlpRef * cluster.edgeTermDx;
+          if (std::abs(u) < EdgeSeriesSums::UMax && std::abs(r) < es.clip) {
+            const int band = std::min(EdgeSeriesSums::NBand - 1, int(std::abs(u) / EdgeSeriesSums::BandWidth));
+            seriesEntries.emplace_back(EdgeSeriesSums::cell(cluster.sector, u > 0. ? 1 : 0, band, group), r);
+          }
+        }
+      }
     }
     if (fit.outlier[point]) {
       mark(point, 1);
@@ -3253,6 +3407,9 @@ void processTrack(const TFTask& task, size_t trackIndex, const FitContext& conte
     ++counters[Residuals];
     counters[ResidualsExcluded] += cluster.excluded;
     mark(point, 0);
+  }
+  if (series && !seriesEntries.empty()) {
+    context.edgeSeries->add(long((task.info->orbit - 1) / context.edgeSeries->stepOrbits), seriesEntries);
   }
   if (edgeTrack) {
     writeEdgeTree(task, trackIndex, fit, clusters, edgeRecords, truthState, sweepOK, context, counters);
@@ -3704,7 +3861,8 @@ long runPass(const std::vector<const TFInfo*>& passTFs, const std::vector<std::s
       openFile = tf->file;
       LOGP(info, "Reading {}", files[tf->file]);
       fileOpen = input.open(files[tf->file], context.itsInFit > 0,
-                            context.clusterFlagMask != 0 || context.clusterBias != nullptr || context.edgeTree != nullptr || context.bestEdgeBias != nullptr || context.edgeQA,
+                            context.clusterFlagMask != 0 || context.clusterBias != nullptr || context.edgeTree != nullptr || context.bestEdgeBias != nullptr || context.edgeQA ||
+                              context.edgeSeries != nullptr,
                             context.edgeTree != nullptr || (context.bestEdgeBias != nullptr && context.bestEdgeBias->hasOccupancy()) || context.edgeQA);
     }
     auto task = std::make_shared<TFTask>();
@@ -4230,6 +4388,20 @@ void fineMapCreatorGBL(std::string fileInput = "files.txt",                     
     LOGP(info, "Edge tree: clusters within {} pads of the pad plane's edge of every {}th track of a TF{}: {}", edgeTreePads, edgeTreeEvery,
          isMC ? ", with the MC truth" : "", edgeTreeFile);
   }
+  // (12-09) the per-step edge sums (env FINE_EDGE_SERIES), <output stem>.edgeSums.root
+  std::unique_ptr<EdgeSeriesSums> edgeSeries;
+  std::string edgeSeriesFile;
+  if (const char* spec = gSystem->Getenv("FINE_EDGE_SERIES"); spec && *spec) {
+    edgeSeries = std::make_unique<EdgeSeriesSums>();
+    if (!edgeSeries->parse(spec, gSystem->Getenv("EDGE_ROWGROUPS"))) {
+      LOGP(fatal, "FINE_EDGE_SERIES \"{}\" / EDGE_ROWGROUPS: need <stepOrbits>[,<clip cm>[,<flag mask>[,<window>]]] and 5 row groups lo-hi within 0-96", spec);
+    }
+    const std::filesystem::path outputPath(fileOutput);
+    edgeSeriesFile = ((outputPath.parent_path().empty() ? std::filesystem::path(".") : outputPath.parent_path()) / (outputPath.stem().string() + ".edgeSums.root")).string();
+    context.edgeSeries = edgeSeries.get();
+    LOGP(info, "Edge series: steps of {} orbits, clip {} cm, flag mask {:#x}, window {}, row groups {} -> {}", edgeSeries->stepOrbits, edgeSeries->clip,
+         edgeSeries->flagMask, edgeSeries->window, edgeSeries->rowGroups, edgeSeriesFile);
+  }
   std::vector<std::array<ChargeSums, 2>> sums(size_t(NSectors) * voxelsPerSector);
   SelectedTFs selected;
   context.edgeQA = edgeQA;
@@ -4336,6 +4508,9 @@ void fineMapCreatorGBL(std::string fileInput = "files.txt",                     
   }
   if (edgeTree) {
     edgeTree->Close();
+  }
+  if (edgeSeries) {
+    edgeSeries->write(edgeSeriesFile, selected.orbits);
   }
   writeOutput(fileOutput, *binning, y2xBinning, z2xBinning, maxZ2X, sums, extraInfo, nFitted, minEntries, writeSums, runNumber,
               orbitResetMS, isPbPb, firstTFTime, lastTFTime, selected, edgeQASums.get(), padSumsData.get(), sShapeData.get(),
