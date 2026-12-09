@@ -1890,6 +1890,7 @@ struct Cluster {
   bool tgSlpValid = true;
   bool excluded = false; ///< de-weighted in the fit
   bool removed = false;  ///< test edgeRemovePads: practically out of the fit, the unbiased residual still there
+  bool spotOut = false;  ///< (12-09) FINE_EDGE_SERIES_OUT: a hot-spot row, practically out of the fit (RemovedSigmaScale), the unbiased residual still there
   bool flagged = false;  ///< a TPC cluster flag of clusterFlagMask: de-weighted in the fit (excluded) and not summed
   double sigmaY = 0.;    ///< the cluster's own error
   double sigmaZ = 0.;
@@ -2189,7 +2190,7 @@ bool fitTrack(std::vector<Cluster>& clusters, TrackParD seed, FitResult& result,
         const auto& cluster = clusters[result.active[point]];
         gbl::GblPoint gblPoint(jacobians[point]);
         if (cluster.type != Cluster::Material) {
-          const double scale = cluster.removed ? RemovedSigmaScale : (cluster.excluded ? ExcludedSigmaScale : 1.);
+          const double scale = (cluster.removed || cluster.spotOut) ? RemovedSigmaScale : (cluster.excluded ? ExcludedSigmaScale : 1.);
           gblPoint.addMeasurement(Eigen::Vector2d(cluster.y - reference[point].getY(), cluster.z - reference[point].getZ()),
                                   Eigen::Vector2d(1. / std::pow(cluster.sigmaY * scale, 2), 1. / std::pow(cluster.sigmaZ * scale, 2)));
         }
@@ -2391,6 +2392,9 @@ enum Counter { Selected,
 /// edge table misses). Every TPC cluster of the fit with a residual, also the fit's outliers and those above the unbiased-pull cut (a fast swing
 /// the table misses must not be cut away); u = the unbiased track position on the pad plane / (row x tan 10 deg), |tgSlp| < 0.5 (reference),
 /// (cluster flags & mask) == 0 (default 0x19, as edgeSeries.C), |r| < clip (default 2 cm = the 20 mm cut of the 0.25-s series).
+/// env FINE_EDGE_SERIES_OUT="<lo-hi,...>:<|u| min>" (e.g. "0-42,70-76:0"): the clusters of these rows with a measured |u| >= the threshold practically out
+/// of the fit (errors x RemovedSigmaScale, decided once, not by the edge / dead-pad logic): the hot spots do not pull the track, their residual is
+/// against the track of ITS + the other TPC rows (no echo of the applied edge table, no attenuation).
 struct EdgeSeriesSums {
   static constexpr int NEdge = 2, NBand = 11, NGroup = 5, NCell = NSectors * NEdge * NBand * NGroup;
   static constexpr double UMax = 1.1, BandWidth = 0.1;
@@ -2400,6 +2404,9 @@ struct EdgeSeriesSums {
   int window = -1;
   std::string rowGroups = "0-4,5-19,20-35,36-62,63-96";
   std::array<int, NRows> groupOfRow{};
+  std::array<char, NRows> outRows{}; ///< env FINE_EDGE_SERIES_OUT="<lo-hi,...>:<|u| min>": rows taken out of the fit (no pull by the hot spots)
+  double outUMin = 0.;
+  std::string outSpec;
   struct Acc {
     std::vector<int> n = std::vector<int>(NCell, 0);
     std::vector<double> s1 = std::vector<double>(NCell, 0.);
@@ -2444,6 +2451,28 @@ struct EdgeSeriesSums {
       }
     }
     return g == NGroup && stepOrbits > 0 && clip > 0.;
+  }
+
+  bool parseOut(const std::string& spec)
+  {
+    outSpec = spec;
+    outRows.fill(0);
+    const auto colon = spec.find(':');
+    const std::string rows = spec.substr(0, colon);
+    outUMin = colon == std::string::npos ? 0. : std::stod(spec.substr(colon + 1));
+    std::stringstream rs(rows);
+    int n = 0;
+    for (std::string item; std::getline(rs, item, ',');) {
+      int lo = -1, hi = -1;
+      if (sscanf(item.c_str(), "%d-%d", &lo, &hi) != 2 || lo < 0 || hi < lo || hi >= NRows) {
+        return false;
+      }
+      for (int row = lo; row <= hi; ++row) {
+        outRows[row] = 1;
+        ++n;
+      }
+    }
+    return n > 0 && outUMin >= 0.;
   }
 
   void add(long step, const std::vector<std::pair<int, double>>& entries)
@@ -3078,7 +3107,11 @@ void processTrack(const TFTask& task, size_t trackIndex, const FitContext& conte
     } else {
       cluster.excluded = cluster.flagged || isExcludedFromFit(cluster.row, context.edgeWeightByTruth && std::isfinite(cluster.yTrue) ? cluster.yTrue : cluster.padY, *context.geometry);
     }
-    nFitClusters += !cluster.excluded && !cluster.removed;
+    // (12-09) FINE_EDGE_SERIES_OUT: the hot-spot rows out of the fit (measured |u| >= the threshold), decided once
+    if (context.edgeSeries && context.edgeSeries->outRows[cluster.row]) {
+      cluster.spotOut = std::abs(cluster.padY) >= context.edgeSeries->outUMin * cluster.xNominal * std::tan(10. * M_PI / 180.);
+    }
+    nFitClusters += !cluster.excluded && !cluster.removed && !cluster.spotOut;
     clusters.push_back(cluster);
   }
   if (nFitClusters < MinFitClusters || clusters.empty()) {
@@ -4398,6 +4431,12 @@ void fineMapCreatorGBL(std::string fileInput = "files.txt",                     
     }
     const std::filesystem::path outputPath(fileOutput);
     edgeSeriesFile = ((outputPath.parent_path().empty() ? std::filesystem::path(".") : outputPath.parent_path()) / (outputPath.stem().string() + ".edgeSums.root")).string();
+    if (const char* out = gSystem->Getenv("FINE_EDGE_SERIES_OUT"); out && *out) {
+      if (!edgeSeries->parseOut(out)) {
+        LOGP(fatal, "FINE_EDGE_SERIES_OUT \"{}\": need <lo-hi,...>:<|u| min> with rows within 0-151", out);
+      }
+      LOGP(info, "Edge series: rows {} out of the fit (errors x {}) where the measured |u| >= {}", out, RemovedSigmaScale, edgeSeries->outUMin);
+    }
     context.edgeSeries = edgeSeries.get();
     LOGP(info, "Edge series: steps of {} orbits, clip {} cm, flag mask {:#x}, window {}, row groups {} -> {}", edgeSeries->stepOrbits, edgeSeries->clip,
          edgeSeries->flagMask, edgeSeries->window, edgeSeries->rowGroups, edgeSeriesFile);
