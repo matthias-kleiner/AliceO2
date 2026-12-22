@@ -1574,13 +1574,64 @@ void TPCFastSpaceChargeCorrectionHelper::addCorrections(
   LOGP(info, "Merge of corrections tooks: {}s", duration);
 }
 
-void TPCFastSpaceChargeCorrectionHelper::mergeCorrections(o2::gpu::TPCFastSpaceChargeCorrection& destinationCorrection,
+bool TPCFastSpaceChargeCorrectionHelper::isSameGrid(const o2::gpu::TPCFastSpaceChargeCorrection& corr1, const o2::gpu::TPCFastSpaceChargeCorrection& corr2)
+{
+  constexpr float MaxDistance = 1.e-3f; // cm, allowed difference of the knot positions
+  constexpr float MaxScale = 1.e-4f;    // allowed difference of the spline scale
+
+  const auto& geo = corr1.getGeometry();
+  if (geo.getNumberOfRows() != corr2.getGeometry().getNumberOfRows()) {
+    return false;
+  }
+  for (int row = 0; row < geo.getNumberOfRows(); row++) {
+    const auto& spline1 = corr1.getSplineForRow(row);
+    const auto& spline2 = corr2.getSplineForRow(row);
+    if (spline1.getGridX1().getNumberOfKnots() != spline2.getGridX1().getNumberOfKnots() ||
+        spline1.getGridX2().getNumberOfKnots() != spline2.getGridX2().getNumberOfKnots()) {
+      return false;
+    }
+    const auto& info1 = corr1.getRowInfo(row);
+    const auto& info2 = corr2.getRowInfo(row);
+    for (const auto& [grid1, grid2] : {std::pair{&info1.gridMeasured, &info2.gridMeasured}, std::pair{&info1.gridReal, &info2.gridReal}}) {
+      auto isSamePosition = [grid1 = grid1, grid2 = grid2](float u1, float v1, float u2, float v2) {
+        float y1, z1, y2, z2;
+        grid1->convGridToLocal(0, u1, v1, y1, z1);
+        grid2->convGridToLocal(0, u2, v2, y2, z2);
+        return std::abs(y1 - y2) < MaxDistance && std::abs(z1 - z2) < MaxDistance;
+      };
+      for (int i = 0; i < spline1.getGridX1().getNumberOfKnots(); i++) {
+        if (!isSamePosition(spline1.getGridX1().getKnot(i).u, 0.f, spline2.getGridX1().getKnot(i).u, 0.f)) {
+          return false;
+        }
+      }
+      for (int i = 0; i < spline1.getGridX2().getNumberOfKnots(); i++) {
+        if (!isSamePosition(0.f, spline1.getGridX2().getKnot(i).u, 0.f, spline2.getGridX2().getKnot(i).u)) {
+          return false;
+        }
+      }
+      for (float z = 0.f; z < geo.getTPCzLength(); z += 1.f) {
+        if (std::abs(grid1->getSpineScaleForZ(z) - grid2->getSpineScaleForZ(z)) > MaxScale) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool TPCFastSpaceChargeCorrectionHelper::mergeCorrections(o2::gpu::TPCFastSpaceChargeCorrection& destinationCorrection,
                                                           const o2::gpu::TPCFastSpaceChargeCorrection& sourceCorrection,
                                                           const std::vector<int>& sectors)
 {
   /// merge of two corrections sector-wise
   TStopwatch watch;
   LOG(info) << "fast space charge correction helper: Merge corrections";
+
+  // The grid is stored per row and is common for all sectors: with different grids either the merged or all other sectors would be wrong
+  if (!isSameGrid(destinationCorrection, sourceCorrection)) {
+    LOGP(error, "The corrections have different grids, the sectors can not be merged. The destination correction is not changed");
+    return false;
+  }
 
   const auto& geo = destinationCorrection.getGeometry();
 
@@ -1589,75 +1640,17 @@ void TPCFastSpaceChargeCorrectionHelper::mergeCorrections(o2::gpu::TPCFastSpaceC
       LOGP(fatal, "Invalid sector number {}. Valid range is [0, {})", sector, geo.getNumberOfSectors());
       continue;
     }
-    auto myThread = [&](int iThread) {
-      for (int row = iThread; row < geo.getNumberOfRows(); row += mNthreads) {
-
-        { // replace the direct correction
-          const auto& destSpline = destinationCorrection.getSplineForRow(row);
-          float* destSplineParameters = destinationCorrection.getCorrectionData(sector, row);
-          const auto& sourceSpline = sourceCorrection.getSplineForRow(row);
-          const float* sourceSplineParameters = sourceCorrection.getCorrectionData(sector, row);
-
-          // ensure the splines are compatible
-          if (destSpline.getGridX1().getNumberOfKnots() != sourceSpline.getGridX1().getNumberOfKnots() ||
-              destSpline.getGridX2().getNumberOfKnots() != sourceSpline.getGridX2().getNumberOfKnots()) {
-            LOGP(error, "Splines for sector {} row {} are not compatible: number of knots in U or V direction do not match", sector, row);
-            continue;
-          }
-          // replace the destination correction with the source correction for this sector and row
-          memcpy(destSplineParameters, sourceSplineParameters, destSpline.getNumberOfParameters() * sizeof(float));
-        }
-
-        { // replace the inverse correction X
-          const auto& destSpline = destinationCorrection.getSplineInvXforRow(row);
-          float* destSplineParameters = destinationCorrection.getCorrectionDataInvX(sector, row);
-          const auto& sourceSpline = sourceCorrection.getSplineInvXforRow(row);
-          const float* sourceSplineParameters = sourceCorrection.getCorrectionDataInvX(sector, row);
-          // ensure the splines are compatible
-          if (destSpline.getGridX1().getNumberOfKnots() != sourceSpline.getGridX1().getNumberOfKnots() ||
-              destSpline.getGridX2().getNumberOfKnots() != sourceSpline.getGridX2().getNumberOfKnots()) {
-            LOGP(error, "Inverse X splines for sector {} row {} are not compatible: number of knots in U or V direction do not match", sector, row);
-            continue;
-          }
-          memcpy(destSplineParameters, sourceSplineParameters, destSpline.getNumberOfParameters() * sizeof(float));
-        }
-
-        { // replace the inverse correction YZ
-          const auto& destSpline = destinationCorrection.getSplineInvYZforRow(row);
-          float* destSplineParameters = destinationCorrection.getCorrectionDataInvYZ(sector, row);
-          const auto& sourceSpline = sourceCorrection.getSplineInvYZforRow(row);
-          const float* sourceSplineParameters = sourceCorrection.getCorrectionDataInvYZ(sector, row);
-          // ensure the splines are compatible
-          if (destSpline.getGridX1().getNumberOfKnots() != sourceSpline.getGridX1().getNumberOfKnots() ||
-              destSpline.getGridX2().getNumberOfKnots() != sourceSpline.getGridX2().getNumberOfKnots()) {
-            LOGP(error, "Inverse YZ splines for sector {} row {} are not compatible: number of knots in U or V direction do not match", sector, row);
-            continue;
-          }
-          memcpy(destSplineParameters, sourceSplineParameters, destSpline.getNumberOfParameters() * sizeof(float));
-        }
-
-        // replace the sector row info
-        auto& destSecRowInfo = destinationCorrection.getRowInfo(row);
-        const auto& sourceSecRowInfo = sourceCorrection.getRowInfo(row);
-        destSecRowInfo = sourceSecRowInfo;
-      } // row
-    }; // thread
-
-    std::vector<std::thread> threads(mNthreads);
-
-    // run n threads
-    for (int i = 0; i < mNthreads; i++) {
-      threads[i] = std::thread(myThread, i);
+    for (int row = 0; row < geo.getNumberOfRows(); row++) {
+      // direct correction, inverse X and inverse YZ correction: 3, 1 and 2 dimensions with 4 parameters per knot
+      const size_t nParameters = 4 * destinationCorrection.getSplineForRow(row).getNumberOfKnots();
+      memcpy(destinationCorrection.getCorrectionData(sector, row), sourceCorrection.getCorrectionData(sector, row), 3 * nParameters * sizeof(float));
+      memcpy(destinationCorrection.getCorrectionDataInvX(sector, row), sourceCorrection.getCorrectionDataInvX(sector, row), nParameters * sizeof(float));
+      memcpy(destinationCorrection.getCorrectionDataInvYZ(sector, row), sourceCorrection.getCorrectionDataInvYZ(sector, row), 2 * nParameters * sizeof(float));
     }
-
-    // wait for the threads to finish
-    for (auto& th : threads) {
-      th.join();
-    }
-
   } // sector
   double duration = watch.RealTime();
   LOGP(info, "Merge of corrections tooks: {}s", duration);
+  return true;
 }
 
 void TPCFastSpaceChargeCorrectionHelper::setDebugUseVoxelCenters()

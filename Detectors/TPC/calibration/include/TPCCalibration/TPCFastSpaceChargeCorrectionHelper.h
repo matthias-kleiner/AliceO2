@@ -169,8 +169,9 @@ class TPCFastSpaceChargeCorrectionHelper
   /// \param destinationCorrection main correction to which the source correction will be added
   /// \param sourceCorrection correction to be added to the main correction
   /// \param sectors vector of sector indices for which the correction will be added
-  /// \return main correction merged with the source correction
-  void mergeCorrections(
+  /// \note both corrections must have the same grid (knots at the same positions), since the grid is common for all sectors
+  /// \return false if the grids are different, the destination correction is not changed in this case
+  bool mergeCorrections(
     o2::gpu::TPCFastSpaceChargeCorrection& destinationCorrection, const o2::gpu::TPCFastSpaceChargeCorrection& sourceCorrection,
     const std::vector<int>& sectors);
 
@@ -193,6 +194,9 @@ class TPCFastSpaceChargeCorrectionHelper
   bool isDebugMirrorAdata2C() const { return mDebugMirrorAdata2C; }
 
  private:
+  /// check if two corrections have the same grid: the knots of all rows at the same positions, the same scaling towards the readout
+  static bool isSameGrid(const o2::gpu::TPCFastSpaceChargeCorrection& corr1, const o2::gpu::TPCFastSpaceChargeCorrection& corr2);
+
   /// geometry initialization
   void initGeometry();
 

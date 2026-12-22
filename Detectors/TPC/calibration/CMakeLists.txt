@@ -186,6 +186,14 @@ o2_add_test(IDCAverageGroup
             ENVIRONMENT O2_ROOT=${CMAKE_BINARY_DIR}/stage
             CONFIGURATIONS RelWithDebInfo Release MinSizeRel)
 
+o2_add_test(CorrectionHelper
+            LABELS tpc
+            PUBLIC_LINK_LIBRARIES O2::TPCCalibration
+            COMPONENT_NAME tpc
+            SOURCES test/testO2TPCCorrectionHelper.cxx
+            ENVIRONMENT O2_ROOT=${CMAKE_BINARY_DIR}/stage
+            CONFIGURATIONS RelWithDebInfo Release MinSizeRel)
+
 o2_add_test(CorrectionMapsLoader
             LABELS tpc
             PUBLIC_LINK_LIBRARIES O2::TPCCalibration
