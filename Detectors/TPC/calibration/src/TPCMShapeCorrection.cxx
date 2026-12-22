@@ -18,6 +18,8 @@
 #include <TFile.h>
 #include <TTree.h>
 #include "Framework/Logger.h"
+#include <algorithm>
+#include <cmath>
 
 using namespace o2::tpc;
 
@@ -34,27 +36,32 @@ void TPCMShapeCorrection::dumpToFile(const char* file, const char* name)
 void TPCMShapeCorrection::dumpToFileSlices(const char* file, const char* name, int nSlices)
 {
   const int nPotentials = mMShapes.mTimeMS.size();
-  const int nValuesPerSlice = std::round(nPotentials / float(nSlices) + 0.5);
-  for (int i = 0; i < nSlices; ++i) {
+  if (nPotentials == 0 || nSlices <= 0) {
+    LOGP(error, "Nothing to store: {} M-shapes, {} slices", nPotentials, nSlices);
+    return;
+  }
+  // rounded up: the last slice can have less values, and there are less slices if there are not enough values
+  const int nValuesPerSlice = (nPotentials + nSlices - 1) / nSlices;
+  for (int i = 0; i * nValuesPerSlice < nPotentials; ++i) {
     TPCMShapeCorrection corr = *this;
     const int idx = i * nValuesPerSlice;
-    const int nOffsStart = (i == 0) ? 0 : 1;
-    const size_t idxStart = idx - nOffsStart;
-    const int nOffsEnd = (i == nSlices - 1) ? 0 : 1;
-    int idxEnd = (idx + nValuesPerSlice + 2 * nOffsEnd);
-    idxEnd = std::clamp(idxEnd, 0, nPotentials);
+    const int idxNext = idx + nValuesPerSlice; // first value of the next slice
+    const bool isLast = idxNext >= nPotentials;
+
+    // each slice contains also the last value of the previous slice and the first two values of the next slice
+    const int idxStart = std::max(idx - 1, 0);
+    const int idxEnd = std::min(idxNext + 2, nPotentials);
 
     corr.mMShapes.mTimeMS = std::vector<double>(mMShapes.mTimeMS.begin() + idxStart, mMShapes.mTimeMS.begin() + idxEnd);
     corr.mMShapes.mBoundaryPotentialIFC = std::vector<BoundaryPotentialIFC>(mMShapes.mBoundaryPotentialIFC.begin() + idxStart, mMShapes.mBoundaryPotentialIFC.begin() + idxEnd);
 
-    long tsCCDBStart = corr.mMShapes.mTimeMS[nOffsStart];
+    // the validity ends where the one of the next slice starts, with an additional margin for the first and the last slice
+    long tsCCDBStart = mMShapes.mTimeMS[idx];
     if (i == 0) {
       tsCCDBStart -= 2. * mMaxDeltaTimeMS;
     }
-
-    long tsCCDBEnd = corr.mMShapes.mTimeMS[corr.mMShapes.mTimeMS.size() - 1 - nOffsEnd];
-    // add additional validation offset for last object
-    if (i == nSlices - 1) {
+    long tsCCDBEnd = mMShapes.mTimeMS[isLast ? (nPotentials - 1) : idxNext];
+    if (isLast) {
       tsCCDBEnd += 2. * mMaxDeltaTimeMS;
     }
     const std::string fileOut = fmt::format("{}_{}_{}_{}.root", file, i, tsCCDBStart, tsCCDBEnd);
@@ -85,22 +92,17 @@ void TPCMShapeCorrection::setFromTree(TTree& tpcMShapeTree)
 BoundaryPotentialIFC TPCMShapeCorrection::getBoundaryPotential(const double timestamp) const
 {
   const auto& time = mMShapes.mTimeMS;
-  // find closest stored M-Shape
+  if (time.empty()) {
+    return BoundaryPotentialIFC{};
+  }
+  // find closest stored M-Shape: the first one at or after the timestamp, or the one before
   const auto lower = std::lower_bound(time.begin(), time.end(), timestamp);
-  const int idx = std::distance(time.begin(), lower);
-  if ((idx > 0) && (idx < time.size())) {
-    // if idx > 0 check preceeding value
-    double diff1 = std::abs(timestamp - *lower);
-    double diff2 = std::abs(timestamp - *(lower - 1));
-    if (diff2 < diff1) {
-      if (diff2 < mMaxDeltaTimeMS) {
-        return mMShapes.mBoundaryPotentialIFC[idx - 1];
-      }
-    } else {
-      if (diff1 < mMaxDeltaTimeMS) {
-        return mMShapes.mBoundaryPotentialIFC[idx];
-      }
-    }
+  auto closest = lower;
+  if ((lower == time.end()) || ((lower != time.begin()) && (std::abs(timestamp - *(lower - 1)) < std::abs(timestamp - *lower)))) {
+    --closest;
+  }
+  if (std::abs(timestamp - *closest) < mMaxDeltaTimeMS) {
+    return mMShapes.mBoundaryPotentialIFC[std::distance(time.begin(), closest)];
   }
   return BoundaryPotentialIFC{};
 }

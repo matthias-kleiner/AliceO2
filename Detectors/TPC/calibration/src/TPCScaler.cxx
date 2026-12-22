@@ -19,6 +19,7 @@
 #include <TTree.h>
 #include "Framework/Logger.h"
 #include "CommonConstants/LHCConstants.h"
+#include <algorithm>
 #include <atomic>
 
 using namespace o2::tpc;
@@ -35,6 +36,10 @@ void TPCScaler::dumpToFile(const char* file, const char* name)
 
 void TPCScaler::dumpToFile(const char* file, const char* name, double startTimeMS, double endTimeMS)
 {
+  // the stored data start at mTimeStampMS
+  if (startTimeMS < mTimeStampMS) {
+    startTimeMS = 0;
+  }
   TPCScaler scaler;
   scaler.mIonDriftTimeMS = mIonDriftTimeMS;
   scaler.mRun = mRun;
@@ -42,12 +47,15 @@ void TPCScaler::dumpToFile(const char* file, const char* name, double startTimeM
   scaler.mTimeStampMS = (startTimeMS <= 0) ? mTimeStampMS : startTimeMS;
   scaler.mIntegrationTimeMS = mIntegrationTimeMS;
 
-  const int dataIdx = (startTimeMS <= 0) ? 0 : getDataIdx(startTimeMS);
-  const int idxDataStart = (startTimeMS <= 0) ? 0 : dataIdx;
-  const int idxDataEndA = ((endTimeMS < 0) || (dataIdx > getNValues(Side::A))) ? getNValues(Side::A) : dataIdx;
-  const int idxDataEndC = ((endTimeMS < 0) || (dataIdx > getNValues(Side::C))) ? getNValues(Side::C) : dataIdx;
-  scaler.mScalerA = std::vector<float>(mScalerA.begin() + idxDataStart, mScalerA.begin() + idxDataEndA);
-  scaler.mScalerC = std::vector<float>(mScalerC.begin() + idxDataStart, mScalerC.begin() + idxDataEndC);
+  // values in the time range [startTimeMS, endTimeMS), limited to the stored data
+  auto getRange = [&](const std::vector<float>& values) {
+    const int nValues = values.size();
+    const int idxStart = (startTimeMS <= 0) ? 0 : std::clamp(getDataIdx(startTimeMS), 0, nValues);
+    const int idxEnd = (endTimeMS < 0) ? nValues : std::clamp(getDataIdx(endTimeMS), idxStart, nValues);
+    return std::vector<float>(values.begin() + idxStart, values.begin() + idxEnd);
+  };
+  scaler.mScalerA = getRange(mScalerA);
+  scaler.mScalerC = getRange(mScalerC);
   scaler.dumpToFile(file, name);
 }
 
