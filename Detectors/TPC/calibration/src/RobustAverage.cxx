@@ -219,11 +219,19 @@ float o2::tpc::RobustAverage::getTrunctedMean(float low, float high)
     const float valMax = mValues[endInd];
 
     double sum = 0;
+    int nBelow = 0;   // number of values < valMin
+    int nInRange = 0; // number of values in [valMin, valMax)
     for (auto val : mValues) {
-      if (val >= valMin && val < valMax) {
+      if (val < valMin) {
+        ++nBelow;
+      } else if (val < valMax) {
         sum += val;
+        ++nInRange;
       }
     }
+    // in case several values are equal to valMin or valMax only a part of them is in the range [startInd, endInd) of the sorted values
+    sum -= static_cast<double>(startInd - nBelow) * valMin;
+    sum += static_cast<double>(endInd - nBelow - nInRange) * valMax;
     const int count = endInd - startInd;
     const float mean = sum / count;
     return mean;

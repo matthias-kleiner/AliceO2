@@ -48,22 +48,6 @@ void o2::tpc::IDCAverageGroup<o2::tpc::IDCAverageGroupCRU>::init()
   for (auto& rob : this->mRobustAverage) {
     rob.reserve(maxValues);
   }
-
-  // init weights
-  const float sigmaEdge = 1.f;
-  this->mWeightsPad.reserve(mOverlapPads);
-  for (int i = 0; i < mOverlapPads; ++i) {
-    const float groupPadsHalf = this->mIDCsGrouped.getGroupPads() / 2.f;
-    const float sigmaPad = groupPadsHalf / sigmaEdge; // assume 3-sigma at the edge of the last pad
-    this->mWeightsPad.emplace_back(normal_dist(groupPadsHalf + i, sigmaPad));
-  }
-
-  this->mWeightsRow.reserve(mOverlapRows);
-  for (int i = 0; i < mOverlapRows; ++i) {
-    const float groupRowsHalf = this->mIDCsGrouped.getGroupRows() / 2.f;
-    const float sigmaRow = groupRowsHalf / sigmaEdge; // assume 3-sigma at the edge of the last pad
-    this->mWeightsRow.emplace_back(normal_dist(groupRowsHalf + i, sigmaRow));
-  }
 }
 
 template <>
@@ -80,37 +64,12 @@ void o2::tpc::IDCAverageGroup<o2::tpc::IDCAverageGroupTPC>::init()
   for (auto& rob : this->mRobustAverage) {
     rob.reserve(maxValues);
   }
-
-  // init weights
-  for (unsigned int region = 0; region < Mapper::NREGIONS; ++region) {
-    const float sigmaEdge = 1.f; /// TODO make configurable
-    this->mWeightsPad[region].reserve(mOverlapPads);
-    for (unsigned int i = 0; i < mOverlapPads; ++i) {
-      const float groupPadsHalf = this->mIDCGroupHelperSector.getGroupingParameter().getGroupPads(i) / 2.f;
-      const float sigmaPad = groupPadsHalf / sigmaEdge; // assume 3-sigma at the edge of the last pad
-      this->mWeightsPad[i].emplace_back(normal_dist(groupPadsHalf + i, sigmaPad));
-    }
-
-    this->mWeightsRow[region].reserve(mOverlapRows);
-    for (unsigned int i = 0; i < mOverlapRows; ++i) {
-      const float groupRowsHalf = this->mIDCGroupHelperSector.getGroupingParameter().getGroupRows(i) / 2.f;
-      const float sigmaRow = groupRowsHalf / sigmaEdge; // assume 3-sigma at the edge of the last pad
-      this->mWeightsRow[i].emplace_back(normal_dist(groupRowsHalf + i, sigmaRow));
-    }
-  }
-}
-
-template <class Type>
-float o2::tpc::IDCAverageGroup<Type>::normal_dist(const float x, const float sigma)
-{
-  const float fac = x / sigma;
-  return std::exp(-fac * fac / 2);
 }
 
 template <>
 void o2::tpc::IDCAverageGroup<o2::tpc::IDCAverageGroupCRU>::processIDCs(const CalDet<PadFlags>* padStatusFlags)
 {
-  std::vector<IDCAverageGroupHelper<IDCAverageGroupCRU>> idcStruct(sNThreads, IDCAverageGroupHelper<IDCAverageGroupCRU>{this->mIDCsGrouped, this->mWeightsPad, this->mWeightsRow, this->mIDCsUngrouped, this->mRobustAverage, this->getCRU()});
+  std::vector<IDCAverageGroupHelper<IDCAverageGroupCRU>> idcStruct(sNThreads, IDCAverageGroupHelper<IDCAverageGroupCRU>{this->mIDCsGrouped, this->mIDCsUngrouped, this->mRobustAverage, this->getCRU()});
 #pragma omp parallel for num_threads(sNThreads)
   for (unsigned int integrationInterval = 0; integrationInterval < this->getNIntegrationIntervals(); ++integrationInterval) {
     const unsigned int threadNum = omp_get_thread_num();
@@ -122,22 +81,24 @@ void o2::tpc::IDCAverageGroup<o2::tpc::IDCAverageGroupCRU>::processIDCs(const Ca
 template <>
 void o2::tpc::IDCAverageGroup<o2::tpc::IDCAverageGroupTPC>::processIDCs(const CalDet<PadFlags>* padStatusFlags)
 {
-  std::vector<IDCAverageGroupHelper<IDCAverageGroupTPC>> idcStruct(sNThreads, IDCAverageGroupHelper<IDCAverageGroupTPC>{this->mIDCsGrouped, this->mWeightsPad, this->mWeightsRow, this->mIDCsUngrouped, this->mRobustAverage, this->mIDCGroupHelperSector});
-  for (int thread = 0; thread < sNThreads; ++thread) {
-    idcStruct[thread].setThreadNum(thread);
-  }
-
   const int cruStart = (mSide == Side::A) ? 0 : CRU::MaxCRU / 2;
   const int cruEnd = (mSide == Side::A) ? CRU::MaxCRU / 2 : CRU::MaxCRU;
+  const unsigned int nIntegrationIntervals = this->getNIntegrationIntervals();
 
-#pragma omp parallel for num_threads(sNThreads)
-  for (unsigned int i = cruStart; i < cruEnd; ++i) {
-    const unsigned int threadNum = omp_get_thread_num();
-    const CRU cru(i);
-    idcStruct[threadNum].setCRU(cru);
-    for (unsigned int integrationInterval = 0; integrationInterval < this->getNIntegrationIntervals(); ++integrationInterval) {
-      idcStruct[threadNum].setIntegrationInterval(integrationInterval);
-      loopOverGroups(idcStruct[threadNum], padStatusFlags);
+#pragma omp parallel num_threads(sNThreads)
+  {
+    // each thread creates its own helper and averaging object: storing the objects of all threads next to each other in a vector leads to false sharing (the averaging object is modified for each pad)
+    std::vector<RobustAverage> robustAverage(1);
+    IDCAverageGroupHelper<IDCAverageGroupTPC> idcStruct{this->mIDCsGrouped, this->mIDCsUngrouped, robustAverage, this->mIDCGroupHelperSector};
+    idcStruct.setThreadNum(0);
+
+#pragma omp for
+    for (int i = cruStart; i < cruEnd; ++i) {
+      idcStruct.setCRU(CRU(i));
+      for (unsigned int integrationInterval = 0; integrationInterval < nIntegrationIntervals; ++integrationInterval) {
+        idcStruct.setIntegrationInterval(integrationInterval);
+        loopOverGroups(idcStruct, padStatusFlags);
+      }
     }
   }
 }
@@ -174,13 +135,13 @@ void o2::tpc::IDCAverageGroup<Type>::drawGrouping(const std::string filename)
       loopOverGroups(idcStruct);
       const int nidcs = this->mIDCsGrouped.getNIDCsPerIntegrationInterval();
       sumIDCs += nidcs;
-      drawGroupingInformations(i, this->mIDCsGrouped.getGroupPads(), this->mIDCsGrouped.getGroupRows(), this->mIDCsGrouped.getGroupLastRowsThreshold(), this->mIDCsGrouped.getGroupLastPadsThreshold(), mOverlapRows, mOverlapPads, nidcs, this->mIDCsGrouped.getGroupPadsSectorEdges());
+      drawGroupingInformations(i, this->mIDCsGrouped.getGroupPads(), this->mIDCsGrouped.getGroupRows(), this->mIDCsGrouped.getGroupLastRowsThreshold(), this->mIDCsGrouped.getGroupLastPadsThreshold(), nidcs, this->mIDCsGrouped.getGroupPadsSectorEdges());
     } else {
       IDCAverageGroupHelper<IDCAverageGroupDraw> idcStruct(this->mIDCGroupHelperSector.getGroupingParameter().getGroupPads(i), this->mIDCGroupHelperSector.getGroupingParameter().getGroupRows(i), this->mIDCGroupHelperSector.getGroupingParameter().getGroupLastRowsThreshold(i), this->mIDCGroupHelperSector.getGroupingParameter().getGroupLastPadsThreshold(i), this->mIDCGroupHelperSector.getGroupingParameter().getGroupPadsSectorEdges(), i, Mapper::PADSPERREGION[i], mapper.getPadRegionInfo(i), *poly);
       loopOverGroups(idcStruct);
       const int nidcs = this->mIDCGroupHelperSector.getNIDCs(i);
       sumIDCs += nidcs;
-      drawGroupingInformations(i, this->mIDCGroupHelperSector.getGroupingParameter().getGroupPads(i), this->mIDCGroupHelperSector.getGroupingParameter().getGroupRows(i), this->mIDCGroupHelperSector.getGroupingParameter().getGroupLastRowsThreshold(i), this->mIDCGroupHelperSector.getGroupingParameter().getGroupLastPadsThreshold(i), mOverlapRows, mOverlapPads, nidcs, this->mIDCGroupHelperSector.getGroupingParameter().getGroupPadsSectorEdges());
+      drawGroupingInformations(i, this->mIDCGroupHelperSector.getGroupingParameter().getGroupPads(i), this->mIDCGroupHelperSector.getGroupingParameter().getGroupRows(i), this->mIDCGroupHelperSector.getGroupingParameter().getGroupLastRowsThreshold(i), this->mIDCGroupHelperSector.getGroupingParameter().getGroupLastPadsThreshold(i), nidcs, this->mIDCGroupHelperSector.getGroupingParameter().getGroupPadsSectorEdges());
     }
   }
 
@@ -196,7 +157,7 @@ void o2::tpc::IDCAverageGroup<Type>::drawGrouping(const std::string filename)
   lat.DrawLatex(xMin + offsx, posYInf, "nPads | nRows | nLastPads | nLastRows");
 
   lat.SetTextColor(kGreen + 2);
-  lat.DrawLatex(mapper.getPadRegionInfo(4).getRadiusFirstRow(), posYInf, "nPadsSectorEdge | overlapRows | overlapPads");
+  lat.DrawLatex(mapper.getPadRegionInfo(4).getRadiusFirstRow(), posYInf, "nPadsSectorEdge");
 
   lat.SetTextColor(kBlack);
   lat.DrawLatex(xMin + offsx, 47.2f, "IDCs");
@@ -206,7 +167,7 @@ void o2::tpc::IDCAverageGroup<Type>::drawGrouping(const std::string filename)
   lat.DrawLatex(xMin + offsx, 50.5f, fmt::format("IDCDelta data rate (short): {} MB/s    IDCs per sector: {}", dataRate, sumIDCs).data());
 
   if constexpr (std::is_same_v<Type, IDCAverageGroupCRU>) {
-    const std::string outName = filename.empty() ? fmt::format("grouping_rows-{}_pads-{}_rowThr-{}_padThr-{}_ovRows-{}_ovPads-{}_edge-{}.pdf", this->mIDCsGrouped.getGroupPads(), this->mIDCsGrouped.getGroupRows(), this->mIDCsGrouped.getGroupLastRowsThreshold(), this->mIDCsGrouped.getGroupLastPadsThreshold(), mOverlapRows, mOverlapPads, this->mIDCsGrouped.getGroupPadsSectorEdges()) : filename;
+    const std::string outName = filename.empty() ? fmt::format("grouping_rows-{}_pads-{}_rowThr-{}_padThr-{}_edge-{}.pdf", this->mIDCsGrouped.getGroupPads(), this->mIDCsGrouped.getGroupRows(), this->mIDCsGrouped.getGroupLastRowsThreshold(), this->mIDCsGrouped.getGroupLastPadsThreshold(), this->mIDCsGrouped.getGroupPadsSectorEdges()) : filename;
     can.SaveAs(outName.data());
   } else {
     std::string sgrRows = {"_"};
@@ -225,14 +186,14 @@ void o2::tpc::IDCAverageGroup<Type>::drawGrouping(const std::string filename)
         sgrPadsTh += fmt::format("{}_", grPadsTh);
       }
     }
-    const std::string outName = filename.empty() ? fmt::format("grouping_rows{}pads{}rowThr{}padThr{}ovRows-{}_ovPads-{}_edge-{}.pdf", sgrRows, sgrPads, sgrRowsTh, sgrPadsTh, mOverlapRows, mOverlapPads, this->mIDCGroupHelperSector.getGroupingParameter().getGroupPadsSectorEdges()) : filename;
+    const std::string outName = filename.empty() ? fmt::format("grouping_rows{}pads{}rowThr{}padThr{}edge-{}.pdf", sgrRows, sgrPads, sgrRowsTh, sgrPadsTh, this->mIDCGroupHelperSector.getGroupingParameter().getGroupPadsSectorEdges()) : filename;
     can.SaveAs(outName.data());
   }
   delete poly;
 }
 
 template <class Type>
-void o2::tpc::IDCAverageGroup<Type>::drawGroupingInformations(const int region, const int grPads, const int grRows, const int groupLastRowsThreshold, const int groupLastPadsThreshold, const int overlapRows, const int overlapPads, const int nIDCs, const int groupPadsSectorEdges) const
+void o2::tpc::IDCAverageGroup<Type>::drawGroupingInformations(const int region, const int grPads, const int grRows, const int groupLastRowsThreshold, const int groupLastPadsThreshold, const int nIDCs, const int groupPadsSectorEdges) const
 {
   const o2::tpc::Mapper& mapper = Mapper::instance();
 
@@ -247,7 +208,7 @@ void o2::tpc::IDCAverageGroup<Type>::drawGroupingInformations(const int region, 
   lat.DrawLatex(radius, -47, fmt::format("{} | {} | {} | {}", grPads, grRows, groupLastRowsThreshold, groupLastPadsThreshold).data());
 
   lat.SetTextColor(kGreen + 2);
-  lat.DrawLatex(radius, -49, fmt::format("{} | {} | {}", groupPadsSectorEdges, overlapRows, overlapPads).data());
+  lat.DrawLatex(radius, -49, fmt::format("{}", groupPadsSectorEdges).data());
 
   // draw number of grouped pads
   lat.SetTextColor(kBlack);
@@ -265,7 +226,6 @@ void o2::tpc::IDCAverageGroup<Type>::loopOverGroups(IDCAverageGroupHelper<LoopTy
   const int lastRow = idcStruct.getLastRow();
   const int groupPadsSectorEdges = idcStruct.getTotalGroupPadsSectorEdges();
   unsigned int rowGrouped = 0;
-  const bool applyWeights = mOverlapRows && mOverlapPads;
 
   if (groupPadsSectorEdges) {
     const auto groupingType = idcStruct.getEdgePadGroupingType();
@@ -283,6 +243,10 @@ void o2::tpc::IDCAverageGroup<Type>::loopOverGroups(IDCAverageGroupHelper<LoopTy
       for (int iYLocalSide = 0; iYLocalSide < 2; ++iYLocalSide) {
         int pad = 0;
         for (int padGroup = 0; padGroup < groupedPads; ++padGroup) {
+          if constexpr (std::is_same_v<LoopType, IDCAverageGroupCRU> || std::is_same_v<LoopType, IDCAverageGroupTPC>) {
+            // clear the values of the previous group (for the first group, the values of the last group of the previous call are still stored)
+            idcStruct.clearRobustAverage();
+          }
           const int nPadsPerGroup = idcStruct.getPadsInGroupSectorEdges(padGroup);
           for (int padInGroup = 0; padInGroup < nPadsPerGroup; ++padInGroup) {
             const int endRow = (groupRowsEdge && (ulrow + stepRow >= Mapper::ROWSPERREGION[region] || !bNotLastrow)) ? (Mapper::ROWSPERREGION[region] - ulrow) : stepRow; // last row in this group
@@ -298,10 +262,10 @@ void o2::tpc::IDCAverageGroup<Type>::loopOverGroups(IDCAverageGroupHelper<LoopTy
                     continue;
                   }
                 }
-                idcStruct.addValue(padInRegion, 1);
+                idcStruct.addValue(padInRegion);
               } else {
                 const GlobalPadNumber padNum = o2::tpc::Mapper::getGlobalPadNumber(irow, ungroupedPad, region);
-                drawLatex(idcStruct, padNum, padInRegion, true);
+                drawLatex(idcStruct, padNum, padInRegion);
               }
             }
             ++pad;
@@ -309,7 +273,6 @@ void o2::tpc::IDCAverageGroup<Type>::loopOverGroups(IDCAverageGroupHelper<LoopTy
           if constexpr (std::is_same_v<LoopType, IDCAverageGroupCRU> || std::is_same_v<LoopType, IDCAverageGroupTPC>) {
             const int ungroupedPad = !iYLocalSide ? pad - 1 : Mapper::PADSPERROW[region][ulrow] - pad;
             idcStruct.setSectorEdgeIDC(ulrow, ungroupedPad);
-            idcStruct.clearRobustAverage();
           } else {
             ++idcStruct.mGroupCounter;
             ++idcStruct.mCol;
@@ -338,18 +301,15 @@ void o2::tpc::IDCAverageGroup<Type>::loopOverGroups(IDCAverageGroupHelper<LoopTy
           idcStruct.clearRobustAverage();
         }
 
-        const int startRow = ((iRow - mOverlapRows) < 0) ? 0 : -mOverlapRows;                                                                                                          // first row in this group
-        const int endRow = ((iRow + groupRows + mOverlapRows) >= Mapper::ROWSPERREGION[region] || !bNotLastrow) ? (Mapper::ROWSPERREGION[region] - iRow) : (mOverlapRows + groupRows); // last row in this group
-        for (int iRowMerge = startRow; iRowMerge < endRow; ++iRowMerge) {
-          const bool bOverlapRowRight = iRowMerge >= groupRows;
+        const int endRow = ((iRow + groupRows) >= Mapper::ROWSPERREGION[region] || !bNotLastrow) ? (Mapper::ROWSPERREGION[region] - iRow) : groupRows; // last row in this group
+        for (int iRowMerge = 0; iRowMerge < endRow; ++iRowMerge) {
           const unsigned int ungroupedRow = iRow + iRowMerge;
           const int offsPad = static_cast<int>(Mapper::ADDITIONALPADSPERROW[region][ungroupedRow]) - static_cast<int>(Mapper::ADDITIONALPADSPERROW[region][iRow]); // offset due to additional pads in pad direction in the current row compared to the first row in the group
 
           const bool lastPad = iPad == nPadsEnd;
-          const int padEnd = lastPad ? (static_cast<int>(Mapper::PADSPERROW[region][ungroupedRow]) - iPad - groupPadsSectorEdges) : (groupPads + offsPad + mOverlapPads); // last ungrouped pad in pad direction
-          const int padStart = offsPad - mOverlapPads;                                                                                                                    // first ungrouped pad in pad direction
+          const int padEnd = lastPad ? (static_cast<int>(Mapper::PADSPERROW[region][ungroupedRow]) - iPad - groupPadsSectorEdges) : (groupPads + offsPad); // last ungrouped pad in pad direction
 
-          for (int ipadMerge = padStart; ipadMerge < padEnd; ++ipadMerge) {
+          for (int ipadMerge = offsPad; ipadMerge < padEnd; ++ipadMerge) {
             const unsigned int ungroupedPad = iYLocalSide ? (iPad + ipadMerge) : Mapper::PADSPERROW[region][ungroupedRow] - (iPad + ipadMerge) - 1;
             const unsigned int padInRegion = Mapper::OFFSETCRULOCAL[region][ungroupedRow] + ungroupedPad;
 
@@ -363,56 +323,16 @@ void o2::tpc::IDCAverageGroup<Type>::loopOverGroups(IDCAverageGroupHelper<LoopTy
                 }
               }
 
-              // set weight for outer pads which are not in the main group
-              if (applyWeights) {
-                float weight = 1;
-                if (iRowMerge < 0) {
-                  // everything on the left border
-                  const int relPosRow = std::abs(iRowMerge);
-                  if (ipadMerge < offsPad) {
-                    const int relPosPad = std::abs(ipadMerge - offsPad);
-                    weight = idcStruct.getWeight(relPosRow, relPosPad);
-                  } else if (!lastPad && ipadMerge >= (groupPads + offsPad)) {
-                    const int relPosPad = std::abs(1 + ipadMerge - (groupPads + offsPad));
-                    weight = idcStruct.getWeight(relPosRow, relPosPad);
-                  } else {
-                    weight = idcStruct.getWeightRow(relPosRow);
-                  }
-                } else if (bNotLastrow && bOverlapRowRight) {
-                  const int relPosRow = std::abs(1 + iRowMerge - (groupRows));
-                  if (ipadMerge < offsPad) {
-                    const int relPosPad = std::abs(ipadMerge - offsPad);
-                    weight = idcStruct.getWeight(relPosRow, relPosPad);
-                  } else if (!lastPad && ipadMerge >= (groupPads + offsPad)) {
-                    const int relPosPad = std::abs(1 + ipadMerge - (groupPads + offsPad));
-                    weight = idcStruct.getWeight(relPosRow, relPosPad);
-                  } else {
-                    weight = idcStruct.getWeightRow(relPosRow);
-                  }
-                } else if (ipadMerge < offsPad) {
-                  // bottom
-                  const int relPadPos = std::abs(ipadMerge - offsPad);
-                  weight = idcStruct.getWeightPad(relPadPos);
-                } else if (!lastPad && ipadMerge >= (groupPads + offsPad)) {
-                  const int relPadPos = std::abs(1 + ipadMerge - (groupPads + offsPad));
-                  weight = idcStruct.getWeightPad(relPadPos);
-                } else {
-                }
-                idcStruct.addValue(padInRegion, weight);
-              } else {
-                idcStruct.addValue(padInRegion);
-              }
-
+              idcStruct.addValue(padInRegion);
             } else {
               // drawing the grouping
               const GlobalPadNumber padNum = o2::tpc::Mapper::getGlobalPadNumber(ungroupedRow, ungroupedPad, region);
-              const bool fillNotPoly = iRowMerge < 0 || (bNotLastrow && bOverlapRowRight) || (ipadMerge < offsPad) || (!lastPad && ipadMerge >= (groupPads + offsPad));
-              drawLatex(idcStruct, padNum, padInRegion, !fillNotPoly, idcStruct.mColors.size());
+              drawLatex(idcStruct, padNum, padInRegion, idcStruct.mColors.size());
             }
           }
         }
         if constexpr (std::is_same_v<LoopType, IDCAverageGroupCRU> || std::is_same_v<LoopType, IDCAverageGroupTPC>) {
-          idcStruct.setGroupedIDC(rowGrouped, padGrouped, applyWeights);
+          idcStruct.setGroupedIDC(rowGrouped, padGrouped);
         } else {
           ++idcStruct.mGroupCounter;
           ++idcStruct.mCol;
@@ -459,7 +379,7 @@ void o2::tpc::IDCAverageGroup<o2::tpc::IDCAverageGroupCRU>::createDebugTree(cons
 {
   o2::utils::TreeStreamRedirector pcstream(nameFile, "RECREATE");
   pcstream.GetFile()->cd();
-  IDCAverageGroupHelper<IDCAverageGroupCRU> idcStruct(this->mIDCsGrouped, this->mWeightsPad, this->mWeightsRow, this->mIDCsUngrouped, this->mRobustAverage, this->getCRU());
+  IDCAverageGroupHelper<IDCAverageGroupCRU> idcStruct(this->mIDCsGrouped, this->mIDCsUngrouped, this->mRobustAverage, this->getCRU());
   for (unsigned int integrationInterval = 0; integrationInterval < this->getNIntegrationIntervals(); ++integrationInterval) {
     idcStruct.set(0, integrationInterval);
     createDebugTree(idcStruct, pcstream);
@@ -470,7 +390,7 @@ void o2::tpc::IDCAverageGroup<o2::tpc::IDCAverageGroupCRU>::createDebugTree(cons
 template <>
 void o2::tpc::IDCAverageGroup<o2::tpc::IDCAverageGroupTPC>::createDebugTree(const char* nameFile)
 {
-  IDCAverageGroupHelper<IDCAverageGroupTPC> idcStruct(this->mIDCsGrouped, this->mWeightsPad, this->mWeightsRow, this->mIDCsUngrouped, this->mRobustAverage, this->mIDCGroupHelperSector);
+  IDCAverageGroupHelper<IDCAverageGroupTPC> idcStruct(this->mIDCsGrouped, this->mIDCsUngrouped, this->mRobustAverage, this->mIDCGroupHelperSector);
   o2::utils::TreeStreamRedirector pcstream(nameFile, "RECREATE");
   pcstream.GetFile()->cd();
   for (unsigned int iCRU = 0; iCRU < CRU::MaxCRU; ++iCRU) {
@@ -501,7 +421,7 @@ void o2::tpc::IDCAverageGroup<o2::tpc::IDCAverageGroupCRU>::createDebugTreeForAl
     }
 
     IDCAverageGroup<IDCAverageGroupCRU>* idcavg = (IDCAverageGroup<IDCAverageGroupCRU>*)fInp.Get(key->GetName());
-    IDCAverageGroupHelper<IDCAverageGroupCRU> idcStruct(idcavg->mIDCsGrouped, idcavg->mWeightsPad, idcavg->mWeightsRow, idcavg->mIDCsUngrouped, idcavg->mRobustAverage, idcavg->getCRU());
+    IDCAverageGroupHelper<IDCAverageGroupCRU> idcStruct(idcavg->mIDCsGrouped, idcavg->mIDCsUngrouped, idcavg->mRobustAverage, idcavg->getCRU());
     for (unsigned int integrationInterval = 0; integrationInterval < idcavg->getNIntegrationIntervals(); ++integrationInterval) {
       idcStruct.set(0, integrationInterval);
       createDebugTree(idcStruct, pcstream);
@@ -565,7 +485,7 @@ void o2::tpc::IDCAverageGroup<Type>::createDebugTree(const IDCAverageGroupHelper
 }
 
 template <class Type>
-void o2::tpc::IDCAverageGroup<Type>::drawLatex(IDCAverageGroupHelper<IDCAverageGroupDraw>& idcStruct, const GlobalPadNumber padNum, const unsigned int padInRegion, const bool fillPoly, const int colOffs) const
+void o2::tpc::IDCAverageGroup<Type>::drawLatex(IDCAverageGroupHelper<IDCAverageGroupDraw>& idcStruct, const GlobalPadNumber padNum, const unsigned int padInRegion, const int colOffs) const
 {
   // drawing the grouping
   static auto coords = o2::tpc::painter::getPadCoordinatesSector();
@@ -586,9 +506,7 @@ void o2::tpc::IDCAverageGroup<Type>::drawLatex(IDCAverageGroupHelper<IDCAverageG
   const int col = idcStruct.mCol % idcStruct.mColors.size();
   const char* groupText = Form("#bf{#color[%d]{%i}}", col + 1, idcStruct.mGroupCounter);
   latex.DrawLatex(xPosDraw, yPosDraw, groupText);
-  if (fillPoly) {
-    idcStruct.mPoly.Fill(xPos, yPos, idcStruct.mColors[col] + colOffs);
-  }
+  idcStruct.mPoly.Fill(xPos, yPos, idcStruct.mColors[col] + colOffs);
 }
 
 template class o2::tpc::IDCAverageGroup<o2::tpc::IDCAverageGroupCRU>;

@@ -34,8 +34,6 @@ o2_add_library(TPCCalibration
                        src/IDCGroupHelperSector.cxx
                        src/IDCGroupingParameter.cxx
                        src/IDCFactorization.cxx
-                       src/IDCFourierTransformBase.cxx
-                       src/IDCFourierTransform.cxx
                        src/IDCDrawHelper.cxx
                        src/RobustAverage.cxx
                        src/IDCCCDBHelper.cxx
@@ -98,8 +96,6 @@ o2_target_root_dictionary(TPCCalibration
                                   include/TPCCalibration/IDCGroupingParameter.h
                                   include/TPCCalibration/IDCContainer.h
                                   include/TPCCalibration/RobustAverage.h
-                                  include/TPCCalibration/IDCFourierTransformBase.h
-                                  include/TPCCalibration/IDCFourierTransform.h
                                   include/TPCCalibration/IDCCCDBHelper.h
                                   include/TPCCalibration/CalibdEdx.h
                                   include/TPCCalibration/CalibratordEdx.h
@@ -170,12 +166,19 @@ o2_add_test_root_macro(macro/calculatedEdx.C
                        PUBLIC_LINK_LIBRARIES O2::TPCCalibration O2::TPCBase
                        LABELS tpc)
 
-o2_add_test(IDCFourierTransform
-            COMPONENT_NAME calibration
-            PUBLIC_LINK_LIBRARIES O2::TPCCalibration
-            SOURCES test/testO2TPCIDCFourierTransform.cxx
-            ENVIRONMENT O2_ROOT=${CMAKE_BINARY_DIR}/stage
+o2_add_test(RobustAverage
             LABELS tpc
+            PUBLIC_LINK_LIBRARIES O2::TPCCalibration
+            COMPONENT_NAME tpc
+            SOURCES test/testO2TPCRobustAverage.cxx
+            CONFIGURATIONS RelWithDebInfo Release MinSizeRel)
+
+o2_add_test(IDCFactorization
+            LABELS tpc
+            PUBLIC_LINK_LIBRARIES O2::TPCCalibration
+            COMPONENT_NAME tpc
+            SOURCES test/testO2TPCIDCFactorization.cxx
+            ENVIRONMENT O2_ROOT=${CMAKE_BINARY_DIR}/stage
             CONFIGURATIONS RelWithDebInfo Release MinSizeRel)
 
 o2_add_test(IDCAverageGroup
@@ -186,9 +189,31 @@ o2_add_test(IDCAverageGroup
             ENVIRONMENT O2_ROOT=${CMAKE_BINARY_DIR}/stage
             CONFIGURATIONS RelWithDebInfo Release MinSizeRel)
 
+o2_add_test(IDCIntervalBuffer
+            LABELS tpc
+            PUBLIC_LINK_LIBRARIES O2::TPCCalibration
+            COMPONENT_NAME tpc
+            SOURCES test/testO2TPCIDCIntervalBuffer.cxx
+            ENVIRONMENT O2_ROOT=${CMAKE_BINARY_DIR}/stage
+            CONFIGURATIONS RelWithDebInfo Release MinSizeRel)
+
+o2_add_test(IDCTFBuffer
+            LABELS tpc
+            PUBLIC_LINK_LIBRARIES O2::TPCCalibration
+            COMPONENT_NAME tpc
+            SOURCES test/testO2TPCIDCTFBuffer.cxx
+            ENVIRONMENT O2_ROOT=${CMAKE_BINARY_DIR}/stage
+            CONFIGURATIONS RelWithDebInfo Release MinSizeRel)
+
+o2_add_test(IDCScalerBuffer
+            LABELS tpc
+            PUBLIC_LINK_LIBRARIES O2::TPCCalibration
+            COMPONENT_NAME tpc
+            SOURCES test/testO2TPCIDCScalerBuffer.cxx
+            ENVIRONMENT O2_ROOT=${CMAKE_BINARY_DIR}/stage
+            CONFIGURATIONS RelWithDebInfo Release MinSizeRel)
+
 if (OpenMP_CXX_FOUND)
     target_compile_definitions(${targetName} PRIVATE WITH_OPENMP)
     target_link_libraries(${targetName} PRIVATE OpenMP::OpenMP_CXX)
 endif()
-
-target_link_libraries(${targetName} PRIVATE FFTW3::fftw3f)

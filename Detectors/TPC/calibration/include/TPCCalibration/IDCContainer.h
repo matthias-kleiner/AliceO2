@@ -213,7 +213,7 @@ struct IDCOne {
   /// default constructor
   IDCOne() = default;
 
-  /// constructor for initializing member with default value (this is used in the IDCFourierTransform class to perform calculation of the fourier coefficients for the first aggregation interval)
+  /// constructor for initializing member with default value
   /// \param nIDC number of IDCs which will be initialized
   IDCOne(const unsigned int nIDC) : mIDCOne{std::vector<float>(nIDC)} {};
 
@@ -452,12 +452,16 @@ class IDCDeltaCompressionHelper
     if (idcDeltaUncompressed.getIDCDelta().empty()) {
       return;
     }
-    idcCompressed.getIDCDelta().reserve(idcDeltaUncompressed.getIDCDelta().size());
     const auto minmaxIDC = std::minmax_element(std::begin(idcDeltaUncompressed.getIDCDelta()), std::end(idcDeltaUncompressed.getIDCDelta()));
-    const auto& paramIDCGroup = ParameterIDCCompression::Instance();
     const float minIDCDelta = std::clamp(*minmaxIDC.first, minValue, maxValue);
     const float maxIDCDelta = std::clamp(*minmaxIDC.second, minValue, maxValue);
     idcCompressed.setCompressionFactor(minIDCDelta, maxIDCDelta);
+    if (minIDCDelta == maxIDCDelta) {
+      // all values are identical (e.g. all values are 0 in case of missing data): avoid the division by zero in compressValue(). The decompressed value is minIDCDelta
+      idcCompressed.getIDCDelta().resize(idcDeltaUncompressed.getIDCDelta().size(), 0);
+      return;
+    }
+    idcCompressed.getIDCDelta().reserve(idcDeltaUncompressed.getIDCDelta().size());
     for (auto& idc : idcDeltaUncompressed.getIDCDelta()) {
       idcCompressed.emplace_back(idc);
     }

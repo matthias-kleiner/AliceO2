@@ -121,7 +121,6 @@ float TPCScaler::getMeanScaler(double timestamp, o2::tpc::Side side) const
   const int nValues = getNValues(side);
   if ((nVals == 0) || (nVals > nValues)) {
     return -1;
-    LOGP(error, "Empty data provided {}", nValues);
   }
 
   // clamp indices to min and max

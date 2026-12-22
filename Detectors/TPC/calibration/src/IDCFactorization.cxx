@@ -251,38 +251,40 @@ void o2::tpc::IDCFactorization::calcIDCZero(const bool norm)
     const o2::tpc::CRU cruTmp(cru);
     const auto side = cruTmp.side();
     const unsigned int region = cruTmp.region();
+    const unsigned int nIDCsPerCRU = mNIDCsPerCRU[region];
     const auto factorIndexGlob = mRegionOffs[region] + mNIDCsPerSector * (cruTmp.sector() % o2::tpc::SECTORSPERSIDE);
+    float* idcZero = mIDCZero[mSideIndex[side]].mIDCZero.data() + factorIndexGlob;
+    std::vector<unsigned int> nIDCsPad(nIDCsPerCRU); // number of received IDCs per pad
     for (unsigned int timeframe = 0; timeframe < mTimeFrames; ++timeframe) {
-      for (unsigned int idcs = 0; idcs < mIDCs[cru][timeframe].size(); ++idcs) {
-        if ((mIDCs[cru][timeframe][idcs] == -1) || (mIDCs[cru][timeframe][idcs] == 0)) {
-          continue;
+      auto& idcs = mIDCs[cru][timeframe];
+      // loop over the integration intervals and the pads separately to avoid the integer division for each IDC
+      for (std::size_t offs = 0; offs < idcs.size(); offs += nIDCsPerCRU) {
+        const unsigned int nPads = std::min<std::size_t>(nIDCsPerCRU, idcs.size() - offs);
+        float* idcsInterval = idcs.data() + offs;
+        for (unsigned int pad = 0; pad < nPads; ++pad) {
+          // values of 0 are valid, e.g. for the integrated clusters in case of no clusters in the integration interval
+          if (idcsInterval[pad] == -1) {
+            continue;
+          }
+          if (norm) {
+            idcsInterval[pad] *= Mapper::INVPADAREA[region];
+          }
+          idcZero[pad] += idcsInterval[pad];
+          ++nIDCsPad[pad];
         }
-        if (norm) {
-          mIDCs[cru][timeframe][idcs] *= Mapper::INVPADAREA[region];
-        }
-        const unsigned int indexGlob = (idcs % mNIDCsPerCRU[region]) + factorIndexGlob;
-        mIDCZero[mSideIndex[side]].fillValueIDCZero(mIDCs[cru][timeframe][idcs], indexGlob);
       }
     }
-  }
 
-// perform normalization per CRU (in case some CRUs lack data)
-#pragma omp parallel for num_threads(sNThreads)
-  for (unsigned int cruInd = 0; cruInd < mCRUs.size(); ++cruInd) {
-    const unsigned int cru = mCRUs[cruInd];
-    const o2::tpc::CRU cruTmp(cru);
-    const auto side = cruTmp.side();
-    const unsigned int region = cruTmp.region();
-    const auto indexStart = mRegionOffs[region] + mNIDCsPerSector * (cruTmp.sector() % o2::tpc::SECTORSPERSIDE);
-    const auto indexEnd = indexStart + mNIDCsPerCRU[region];
-
-    const auto normFac = getNIntegrationIntervals(cru);
-    if (normFac == 0) {
+    // normalize to the number of received IDCs for each pad: IDCs which were not received have a value of -1, normalizing to the number of integration intervals of the CRU would bias IDC0 of these pads
+    if (getNIntegrationIntervals(cru) == 0) {
       LOGP(info, "number of integration intervals is zero for CRU {}! Skipping normalization of IDC0", cru);
       continue;
     }
-
-    std::transform(mIDCZero[mSideIndex[side]].mIDCZero.begin() + indexStart, mIDCZero[mSideIndex[side]].mIDCZero.begin() + indexEnd, mIDCZero[mSideIndex[side]].mIDCZero.begin() + indexStart, [normVal = normFac](auto& val) { return val / normVal; });
+    for (unsigned int pad = 0; pad < nIDCsPerCRU; ++pad) {
+      if (nIDCsPad[pad] > 0) {
+        idcZero[pad] /= nIDCsPad[pad];
+      }
+    }
   }
 }
 
@@ -341,145 +343,163 @@ void o2::tpc::IDCFactorization::calcIDCOne()
     std::fill(idcOne.mIDCOne.begin(), idcOne.mIDCOne.end(), 1);
   }
 
-#pragma omp parallel for num_threads(sNThreads)
+  // map the global integration interval to the time frame and the integration interval in the time frame
+  std::vector<std::pair<unsigned int, unsigned int>> intervalsTF;
+  intervalsTF.reserve(integrationIntervals);
   for (unsigned int timeframe = 0; timeframe < mTimeFrames; ++timeframe) {
-    const unsigned int nIDCsSide = mNIDCsPerSector * SECTORSPERSIDE;
-    std::vector<std::vector<std::vector<float>>> idcOneSafe(mSides.size()); // side -> intervals -> IDCs
-
-    // reserve memory
-    for (auto& interavalvec : idcOneSafe) {
-      interavalvec.resize(mIntegrationIntervalsPerTF[timeframe]);
-      for (auto& idcsPerInteraval : interavalvec) {
-        idcsPerInteraval.reserve(nIDCsSide);
-      }
+    for (unsigned int interval = 0; interval < mIntegrationIntervalsPerTF[timeframe]; ++interval) {
+      intervalsTF.emplace_back(timeframe, interval);
     }
 
-    // loop over CRUs and fill idcOneSafe vector with IDC/IDC0 values
+    // IDCs exceeding the expected number of integration intervals are not used
     for (unsigned int cruInd = 0; cruInd < mCRUs.size(); ++cruInd) {
       const unsigned int cru = mCRUs[cruInd];
-      const o2::tpc::CRU cruTmp(cru);
-      const unsigned int region = cruTmp.region();
-      const auto side = cruTmp.side();
-      const unsigned int indexSide = mSideIndex[side];
-      const auto factorIndexGlob = mRegionOffs[region] + mNIDCsPerSector * (cruTmp.sector() % o2::tpc::SECTORSPERSIDE);
-      unsigned int integrationIntervalOffset = 0;
-      calcIDCOne(mIDCs[cru][timeframe], mNIDCsPerCRU[region], integrationIntervalOffset, factorIndexGlob, cru, idcOneSafe[indexSide], &mIDCZero[indexSide], mInputGrouped ? nullptr : mPadFlagsMap.get(), mUsePadStatusMap);
-    }
-
-    // calculate global offset for interval
-    int offsInterval = 0;
-    for (unsigned int tf = 0; tf < timeframe; ++tf) {
-      offsInterval += mIntegrationIntervalsPerTF[tf];
-    }
-
-    for (int side = 0; side < mSides.size(); ++side) {
-      const unsigned int indexSide = mSideIndex[side];
-      for (int interval = 0; interval < mIntegrationIntervalsPerTF[timeframe]; ++interval) {
-
-        // calculate robust average for each slice
-        const int intervalGlobal = interval + offsInterval;
-        if (!idcOneSafe[indexSide].empty()) {
-          RobustAverage average(std::move(idcOneSafe[indexSide][interval]));
-          const float mean = average.getTrunctedMean(0.05, 0.95);
-          const float median = average.getMedian();
-          const float rms = average.getStdDev();
-          if (mean != 0) {
-            mIDCOne[indexSide].mIDCOne[intervalGlobal] = mean;
-          }
-          mIDCOne[indexSide].mIDCOneMedian[intervalGlobal] = median;
-          mIDCOne[indexSide].mIDCOneRMS[intervalGlobal] = rms;
-        }
+      const std::size_t nIDCsMax = static_cast<std::size_t>(mIntegrationIntervalsPerTF[timeframe]) * mNIDCsPerCRU[CRU(cru).region()];
+      if (mIDCs[cru][timeframe].size() > nIDCsMax) {
+        LOGP(error, "Received {} IDCs for CRU {} and TF {}, which is larger than the expected maximum of {} IDCs. Skipping the additional IDCs", mIDCs[cru][timeframe].size(), cru, timeframe, nIDCsMax);
       }
     }
   }
-}
 
-template <typename DataVec>
-void o2::tpc::IDCFactorization::calcIDCOne(const DataVec& idcsData, const int idcsPerCRU, const int integrationIntervalOffset, const unsigned int indexOffset, const CRU cru, std::vector<std::vector<float>>& idcOneTmp, const IDCZero* idcZero, const CalDet<PadFlags>* flagMap, const bool usePadStatusMap)
-{
-  for (unsigned int idcs = 0; idcs < idcsData.size(); ++idcs) {
-    if ((idcsData[idcs] == -1) || (idcsData[idcs] == 0)) {
-      continue;
+  const unsigned int nIDCsSide = mNIDCsPerSector * SECTORSPERSIDE;
+  const CalDet<PadFlags>* padFlagsMap = (mUsePadStatusMap && !mInputGrouped) ? mPadFlagsMap.get() : nullptr;
+
+  // parallelize over the integration intervals: a time frame can contain many integration intervals in case the IDCs are buffered on the FLPs
+#pragma omp parallel num_threads(sNThreads)
+  {
+    // thread local objects for averaging the IDCs of one integration interval, which are reused for all integration intervals
+    std::vector<RobustAverage> averages;
+    averages.reserve(mSides.size());
+    for (unsigned int i = 0; i < mSides.size(); ++i) {
+      averages.emplace_back(nIDCsSide, false);
     }
 
-    const unsigned int integrationInterval = idcs / idcsPerCRU + integrationIntervalOffset;
-    const unsigned int localPad = (idcs % idcsPerCRU);
-    const unsigned int indexGlob = localPad + indexOffset;
-    const auto idcZeroVal = idcZero ? idcZero->mIDCZero[indexGlob] : 1;
-
-    // check pad in case of input is not grouped
-    if (usePadStatusMap && flagMap) {
-      const o2::tpc::PadFlags flag = flagMap->getCalArray(cru).getValue(localPad);
-      if ((flag & PadFlags::flagSkip) == PadFlags::flagSkip) {
-        continue;
+#pragma omp for
+    for (unsigned int intervalGlobal = 0; intervalGlobal < intervalsTF.size(); ++intervalGlobal) {
+      const auto [timeframe, interval] = intervalsTF[intervalGlobal];
+      for (auto& average : averages) {
+        average.clear();
       }
-    }
 
-    if (idcOneTmp.size() <= integrationInterval) {
-      LOGP(error, "integrationInterval {} is larger than maximum: {}", integrationInterval, idcOneTmp.size());
-      break;
-    }
-    const double epsilon = 0.001;
-    if (std::abs(idcZeroVal) > epsilon) {
-      idcOneTmp[integrationInterval].emplace_back(idcsData[idcs] / idcZeroVal);
+      // loop over CRUs and fill IDC/IDC0 values
+      for (unsigned int cruInd = 0; cruInd < mCRUs.size(); ++cruInd) {
+        const unsigned int cru = mCRUs[cruInd];
+        const o2::tpc::CRU cruTmp(cru);
+        const unsigned int region = cruTmp.region();
+        const unsigned int indexSide = mSideIndex[cruTmp.side()];
+        const unsigned int nIDCsPerCRU = mNIDCsPerCRU[region];
+        const auto& idcs = mIDCs[cru][timeframe];
+        const std::size_t offs = static_cast<std::size_t>(interval) * nIDCsPerCRU;
+        if (offs >= idcs.size()) {
+          continue;
+        }
+        const unsigned int nPads = std::min<std::size_t>(nIDCsPerCRU, idcs.size() - offs);
+        const auto factorIndexGlob = mRegionOffs[region] + mNIDCsPerSector * (cruTmp.sector() % o2::tpc::SECTORSPERSIDE);
+        const float* idcZero = mIDCZero[indexSide].mIDCZero.data() + factorIndexGlob;
+        const PadFlags* padFlags = padFlagsMap ? padFlagsMap->getCalArray(cru).getData().data() : nullptr;
+        auto& average = averages[indexSide];
+        for (unsigned int pad = 0; pad < nPads; ++pad) {
+          const float idc = idcs[offs + pad];
+          if ((idc == -1) || (idc == 0)) {
+            continue;
+          }
+
+          // check pad in case of input is not grouped
+          if (padFlags && ((padFlags[pad] & PadFlags::flagSkip) == PadFlags::flagSkip)) {
+            continue;
+          }
+
+          const float idcZeroVal = idcZero[pad];
+          const double epsilon = 0.001;
+          if (std::abs(idcZeroVal) > epsilon) {
+            average.addValue(idc / idcZeroVal);
+          }
+        }
+      }
+
+      // calculate robust average for each side
+      for (unsigned int indexSide = 0; indexSide < averages.size(); ++indexSide) {
+        auto& average = averages[indexSide];
+        const float mean = average.getTrunctedMean(0.05, 0.95);
+        const float median = average.getMedian();
+        const float rms = average.getStdDev();
+        if (mean != 0) {
+          mIDCOne[indexSide].mIDCOne[intervalGlobal] = mean;
+        }
+        mIDCOne[indexSide].mIDCOneMedian[intervalGlobal] = median;
+        mIDCOne[indexSide].mIDCOneRMS[intervalGlobal] = rms;
+      }
     }
   }
 }
 
 void o2::tpc::IDCFactorization::calcIDCDelta()
 {
-  const unsigned int nIDCsSide = mNIDCsPerSector * SECTORSPERSIDE;
   for (auto side : mSides) {
-    for (unsigned int i = 0; i < getNChunks(side); ++i) {
-      const auto idcsSide = nIDCsSide * getNIntegrationIntervalsInChunk(i);
-      mIDCDelta[mSideIndex[side]][i].getIDCDelta().clear();
-      mIDCDelta[mSideIndex[side]][i].getIDCDelta().resize(idcsSide);
+    for (unsigned int chunk = 0; chunk < getNChunks(side); ++chunk) {
+      calcIDCDelta(side, chunk, mIDCDelta[mSideIndex[side]][chunk]);
     }
   }
+}
+
+void o2::tpc::IDCFactorization::calcIDCDelta(const Side side, const unsigned int chunk, IDCDelta<float>& idcDelta) const
+{
+  const unsigned int nIDCsSide = mNIDCsPerSector * SECTORSPERSIDE;
+  const unsigned int firstTF = chunk * mTimeFramesDeltaIDC;
+  const unsigned int lastTF = firstTF + getNTFsPerChunk(chunk);
+  const unsigned long firstIntervalChunk = getNIntegrationIntervalsToChunk(chunk);
+  const std::size_t nIDCsChunk = static_cast<std::size_t>(nIDCsSide) * getNIntegrationIntervalsInChunk(chunk);
+  const auto& intervalsPerTF = mIntegrationIntervalsPerTF.empty() ? getAllIntegrationIntervalsPerTF() : mIntegrationIntervalsPerTF;
+
+  // all values are set below: in case the output is reused no reallocation and initialization of the memory is needed
+  auto& idcDeltaVec = idcDelta.getIDCDelta();
+  if (idcDeltaVec.capacity() < nIDCsChunk) {
+    idcDeltaVec.clear(); // avoid copying the old values during the reallocation
+  }
+  idcDeltaVec.resize(nIDCsChunk);
+
+  std::array<bool, CRU::MaxCRU> processCRU{};
+  for (const auto cru : mCRUs) {
+    processCRU[cru] = true;
+  }
+
+  const unsigned int indexSide = mSideIndex[side];
+  const bool usePadStatusMap = mUsePadStatusMap && !mInputGrouped && mPadFlagsMap;
+  const unsigned int cruStart = (side == Side::A) ? 0 : CRU::MaxCRU / 2;
+  const unsigned int cruEnd = cruStart + CRU::MaxCRU / 2;
 
 #pragma omp parallel for num_threads(sNThreads)
-  for (unsigned int cruInd = 0; cruInd < mCRUs.size(); ++cruInd) {
-    const unsigned int cru = mCRUs[cruInd];
+  for (unsigned int cru = cruStart; cru < cruEnd; ++cru) {
     const o2::tpc::CRU cruTmp(cru);
     const unsigned int region = cruTmp.region();
-    const auto side = cruTmp.side();
+    const unsigned int nIDCsPerCRU = mNIDCsPerCRU[region];
     const auto factorIndexGlob = mRegionOffs[region] + mNIDCsPerSector * (cruTmp.sector() % o2::tpc::SECTORSPERSIDE);
-    unsigned int integrationIntervallast = 0;
-    unsigned int integrationIntervallastLocal = 0;
-    unsigned int lastChunk = 0;
+    const float* idcZero = mIDCZero[indexSide].mIDCZero.data() + factorIndexGlob;
+    const PadFlags* padFlags = usePadStatusMap ? mPadFlagsMap->getCalArray(cru).getData().data() : nullptr;
 
-    for (unsigned int timeframe = 0; timeframe < mTimeFrames; ++timeframe) {
-      const unsigned int chunk = getChunk(timeframe);
-      if (lastChunk != chunk) {
-        integrationIntervallastLocal = 0;
-      }
-
-      for (unsigned int idcs = 0; idcs < mIDCs[cru][timeframe].size(); ++idcs) {
-        if ((mIDCs[cru][timeframe][idcs] == -1) || (mIDCs[cru][timeframe][idcs] == 0)) {
-          continue;
-        }
-        const unsigned int intervallocal = idcs / mNIDCsPerCRU[region];
-        const unsigned int integrationIntervalGlobal = intervallocal + integrationIntervallast;
-        const unsigned int integrationIntervalLocal = intervallocal + integrationIntervallastLocal;
-        const unsigned int localPad = idcs % mNIDCsPerCRU[region];
-        const unsigned int indexGlob = localPad + factorIndexGlob;
-        const auto idcZero = mIDCZero[mSideIndex[side]].mIDCZero[indexGlob];
-        const auto idcOne = mIDCOne[mSideIndex[side]].mIDCOne[integrationIntervalGlobal];
-        const auto mult = idcZero * idcOne;
-        auto val = (mult != 0) ? mIDCs[cru][timeframe][idcs] / mult - 1 : 0;
-        if (mUsePadStatusMap && !mInputGrouped && mPadFlagsMap) {
-          const o2::tpc::PadFlags flag = mPadFlagsMap->getCalArray(cru).getValue(localPad);
-          if ((flag & PadFlags::flagSkip) == PadFlags::flagSkip) {
-            val = 0;
+    std::size_t intervalLocal = 0; // integration interval in the chunk
+    for (unsigned int timeframe = firstTF; timeframe < lastTF; ++timeframe) {
+      const auto& idcs = mIDCs[cru][timeframe];
+      for (unsigned int interval = 0; interval < intervalsPerTF[timeframe]; ++interval, ++intervalLocal) {
+        float* idcDeltaInterval = idcDeltaVec.data() + intervalLocal * nIDCsSide + factorIndexGlob;
+        const std::size_t offs = static_cast<std::size_t>(interval) * nIDCsPerCRU;
+        // number of pads with data: in case of missing data the Delta IDCs are set to 0
+        const unsigned int nPads = (processCRU[cru] && (offs < idcs.size())) ? std::min<std::size_t>(nIDCsPerCRU, idcs.size() - offs) : 0;
+        const float idcOne = mIDCOne[indexSide].mIDCOne[firstIntervalChunk + intervalLocal];
+        for (unsigned int pad = 0; pad < nPads; ++pad) {
+          const float idc = idcs[offs + pad];
+          float val = 0;
+          if ((idc != -1) && (idc != 0)) {
+            const float mult = idcZero[pad] * idcOne;
+            val = (mult != 0) ? idc / mult - 1 : 0;
+            if (padFlags && ((padFlags[pad] & PadFlags::flagSkip) == PadFlags::flagSkip)) {
+              val = 0;
+            }
           }
+          idcDeltaInterval[pad] = val;
         }
-        mIDCDelta[mSideIndex[side]][chunk].setIDCDelta(indexGlob + integrationIntervalLocal * nIDCsSide, val);
+        std::fill(idcDeltaInterval + nPads, idcDeltaInterval + nIDCsPerCRU, 0.f);
       }
-
-      const unsigned int intervals = mIntegrationIntervalsPerTF[timeframe];
-      integrationIntervallast += intervals;
-      integrationIntervallastLocal += intervals;
-      lastChunk = chunk;
     }
   }
 }
@@ -593,7 +613,7 @@ void o2::tpc::IDCFactorization::createStatusMapOutlier(const bool debug)
               mPadFlagsMap->getCalArray(cru).setValue(padInRegion, flag);
             }
           } // loop over pads in row
-        }   // end iteration
+        } // end iteration
       }
     }
   }
@@ -643,10 +663,10 @@ void o2::tpc::IDCFactorization::checkFECs(const float maxOutliersPerFEC)
               }
             }
           } // loop over pads in row
-        }   // end iteration
-      }     // loop region
-    }       // loop sector
-  }         // loop iter
+        } // end iteration
+      } // loop region
+    } // loop sector
+  } // loop iter
 }
 
 void o2::tpc::IDCFactorization::checkNeighbourOutliers(const int maxIter, const int nOutliersNeighbours)
@@ -815,21 +835,16 @@ std::vector<unsigned int> o2::tpc::IDCFactorization::getAllIntegrationIntervalsP
       }
 
       if (intervalsInTF == -1) {
-        if ((ordering.size() != nTFs)) {
-          if (iTF == 0) {
-            intervalsInTF = ordering.front();
-          } else if (iTF == 1) {
-            intervalsInTF = ordering[1];
-          }
+        // no data received for this TF: get the number of integration intervals from the ordering of the previous (iter=0) or next (iter=1) TFs
+        // the neighbouring TFs can only be checked if they exist (e.g. if no three consecutive TFs with data were found, firstTF=0 and the TFs at the beginning might be empty)
+        const int m1Val = (iter == 0) ? -1 : +1;
+        const int iTFm1 = iTF + m1Val;
+        const int iTFm2 = iTF + 2 * m1Val;
+        const bool checkNeighbours = (nTFs == nMaxTFs) && (iTFm2 >= 0) && (iTFm2 < static_cast<int>(mTimeFrames));
+        if (checkNeighbours && (integrationIntervalsPerTF[iTFm1] == ordering[1]) && (integrationIntervalsPerTF[iTFm2] == ordering[2])) {
+          intervalsInTF = ordering[0];
         } else {
-          const int m1Val = (iter == 0) ? -1 : +1;
-          const int intervalsLastm1 = integrationIntervalsPerTF[iTF + m1Val];
-          const int intervalsLastm2 = integrationIntervalsPerTF[iTF + 2 * m1Val];
-          if ((intervalsLastm1 == ordering[1]) && (intervalsLastm2 == ordering[2])) {
-            intervalsInTF = ordering[0];
-          } else {
-            intervalsInTF = ordering[1];
-          }
+          intervalsInTF = ordering[std::min(1, nTFs - 1)];
         }
       }
 
@@ -844,7 +859,7 @@ std::vector<unsigned int> o2::tpc::IDCFactorization::getAllIntegrationIntervalsP
   return integrationIntervalsPerTF;
 }
 
-void o2::tpc::IDCFactorization::factorizeIDCs(const bool norm, const bool calcDeltas)
+void o2::tpc::IDCFactorization::factorizeIDCs(const bool norm, const bool calcDeltas, const bool endOfRun)
 {
   using timer = std::chrono::high_resolution_clock;
 
@@ -873,9 +888,18 @@ void o2::tpc::IDCFactorization::factorizeIDCs(const bool norm, const bool calcDe
 
   start = timer::now();
   mIntegrationIntervalsPerTF = getAllIntegrationIntervalsPerTF();
+  if (endOfRun) {
+    // the TFs after the last TF with data do not exist: do not use the expected number of integration intervals for them
+    for (int iTF = static_cast<int>(mTimeFrames) - 1; iTF >= 0; --iTF) {
+      if (std::any_of(mCRUs.begin(), mCRUs.end(), [this, iTF](const auto cru) { return !mIDCs[cru][iTF].empty(); })) {
+        break;
+      }
+      mIntegrationIntervalsPerTF[iTF] = 0;
+    }
+  }
   stop = timer::now();
   time = stop - start;
-  totalTime = time.count();
+  totalTime += time.count();
   LOGP(info, "Getting integration intervals for all TFs time: {}", time.count());
 
   LOGP(info, "Calculating IDC1");
@@ -963,23 +987,12 @@ unsigned int o2::tpc::IDCFactorization::getNTFsPerChunk(const unsigned int chunk
   return ((chunk == getNChunks(mSides.front()) - 1) && remain) ? remain : mTimeFramesDeltaIDC;
 }
 
-std::vector<unsigned int> o2::tpc::IDCFactorization::getIntegrationIntervalsPerTF(const int cru) const
-{
-  const uint32_t cruTmp = (cru < 0) ? mCRUs.front() : cru;
-  const auto region = CRU(cruTmp).region();
-  std::vector<unsigned int> integrationIntervalsPerTF;
-  integrationIntervalsPerTF.reserve(mTimeFrames);
-  for (unsigned int tf = 0; tf < mTimeFrames; ++tf) {
-    integrationIntervalsPerTF.emplace_back(mIDCs[cruTmp][tf].size() / mNIDCsPerCRU[region]);
-  }
-  return integrationIntervalsPerTF;
-}
-
 void o2::tpc::IDCFactorization::reset()
 {
   for (auto& tf : mIDCs) {
     for (auto& idcs : tf) {
-      idcs.clear();
+      // release the memory: the IDCs of the next aggregation interval are moved in (see setIDCs())
+      std::vector<float>().swap(idcs);
     }
   }
 }
@@ -1240,5 +1253,3 @@ bool o2::tpc::IDCFactorization::checkReceivedIDCs()
   }
   return idcsGood;
 }
-
-template void o2::tpc::IDCFactorization::calcIDCOne(const o2::pmr::vector<float>&, const int, const int, const unsigned int, const CRU, std::vector<std::vector<float>>&, const IDCZero*, const CalDet<PadFlags>*, const bool);

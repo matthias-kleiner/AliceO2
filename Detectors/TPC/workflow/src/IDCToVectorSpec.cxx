@@ -147,10 +147,9 @@ class IDCToVectorDevice : public o2::framework::Task
       mRawOutputFile.open(rawFileName, std::ios::binary);
     }
 
-    uint32_t heartbeatOrbit = 0;
-    uint32_t heartbeatBC = 0;
     uint32_t tfCounter = 0;
-    bool first = true;
+    bool first = true;       // first IDC packet in the TF
+    uint32_t firstOrbit = 0; // first orbit of the TF, which is used as reference for the position of the IDC packets
     bool hasErrors = false;
 
     CalPad* pedestals = mPedestal.get();
@@ -181,9 +180,12 @@ class IDCToVectorDevice : public o2::framework::Task
           }
 
           auto rdhPtr = reinterpret_cast<const o2::header::RDHAny*>(it.raw());
+          if (!rdhPtr) {
+            throw std::runtime_error("could not get RDH from packet");
+          }
           const auto rdhVersion = RDHUtils::getVersion(rdhPtr);
-          if (!rdhPtr || rdhVersion < 6) {
-            throw std::runtime_error(fmt::format("could not get RDH from packet, or version {} < 6", rdhVersion).data());
+          if (rdhVersion < 6) {
+            throw std::runtime_error(fmt::format("RDH version {} < 6", rdhVersion).data());
           }
 
           // ---| extract hardware information to do the processing |---
@@ -216,38 +218,53 @@ class IDCToVectorDevice : public o2::framework::Task
           auto& idcVec = mIDCvectors[cruID];
           auto& infoVec = mIDCInfos[cruID];
 
-          assert(size == sizeof(idc::Container));
+          if (size < sizeof(idc::Container)) {
+            LOGP(error, "IDC packet for CRU {} in TF {} has a size of {}, which is smaller than the expected size of {}, skipping packet", cruID, tfCounter, size, sizeof(idc::Container));
+            hasErrors = true;
+            continue;
+          }
           auto data = it.data();
           auto& idcs = *((idc::Container*)(data));
           const uint32_t orbit = idcs.header.heartbeatOrbit;
           const uint32_t bc = idcs.header.heartbeatBC;
           // LOGP(info, "IDC Procssing orbit/BC: {:9}/{:4}", orbit, bc);
 
-          auto infoIt = std::find(infoVec.begin(), infoVec.end(), orbit);
-          if (!infoVec.size()) {
-            infoVec.emplace_back(orbit, bc);
-            infoIt = infoVec.end() - 1;
-          } else if (infoIt == infoVec.end()) {
-            auto& lastInfo = infoVec.back();
-            if ((orbit - lastInfo.heartbeatOrbit) != mNOrbitsIDC) {
-              LOGP(error, "received packet with invalid jump in idc orbit ({} - {} == {} != {})", orbit, lastInfo.heartbeatOrbit, int(orbit) - int(lastInfo.heartbeatOrbit), mNOrbitsIDC);
-              hasErrors = true;
+          // position of the IDCs in the TF. The orbit of the IDC packet is the first orbit of the integration interval and the packet is sent after the integration in the TF which contains the end of the interval.
+          // Using the orbit and not the number of received packets keeps the position in case of lost packets
+          const uint32_t orbitEnd = orbit + mNOrbitsIDC;
+          if (first) {
+            first = false;
+            firstOrbit = dh->firstTForbit;
+            const uint32_t orbitRDH = RDHUtils::getHeartBeatOrbit(rdhPtr);
+            if ((orbitRDH - firstOrbit) >= (mMaxIDCPerTF * mNOrbitsIDC)) {
+              LOGP(warning, "First orbit {} of TF {} does not match to the orbit {} of the data. Using the orbit of the first IDC packet as reference", firstOrbit, tfCounter, orbitRDH);
+              firstOrbit = orbitRDH;
             }
-            infoVec.emplace_back(orbit, bc);
-            infoIt = infoVec.end() - 1;
+          }
+          const size_t idcOffset = (orbitEnd - firstOrbit) / mNOrbitsIDC; // unsigned: large value in case the packet is before the start of the TF
+          if (idcOffset >= mMaxIDCPerTF) {
+            LOGP(error, "IDC packet with orbit {} for CRU {} is outside of TF {} with first orbit {}, skipping packet", orbit, cruID, tfCounter, firstOrbit);
+            hasErrors = true;
+            continue;
+          }
+
+          // add also entries for missing packets before this packet
+          for (size_t i = infoVec.size(); i <= idcOffset; ++i) {
+            infoVec.emplace_back(orbit - (idcOffset - i) * mNOrbitsIDC, bc);
           }
 
           // check if end poit was already processed
-          auto& lastInfo = *infoIt;
+          auto& lastInfo = infoVec[idcOffset];
+          if (lastInfo.heartbeatOrbit != orbit) {
+            LOGP(error, "received IDC packet with orbit {} for CRU {} in TF {}, but expected orbit {}", orbit, cruID, tfCounter, lastInfo.heartbeatOrbit);
+            hasErrors = true;
+          }
           if (lastInfo.wasEPseen(endPoint)) {
             LOGP(debug, "Already received another data packet for CRU {}, ep {}, orbit {}, bc {}", cruID, endPoint, orbit, bc);
             continue;
           }
 
           lastInfo.setEPseen(endPoint);
-          // idc value offset in present time frame
-          const size_t idcOffset = std::distance(infoVec.begin(), infoIt);
-
           // TODO: for debugging, remove later
           // LOGP(info, "processing IDCs for CRU {}, ep {}, feeId {:6} ({:3}/{}/{:2}), detField: {}, orbit {}, bc {}, idcOffset {}, idcVec size {}, epSeen {:02b}", cruID, endPoint, feeId, cruID, endPoint, link, detField, orbit, bc, idcOffset, idcVec.size(), lastInfo.epSeen);
 
@@ -334,6 +351,8 @@ class IDCToVectorDevice : public o2::framework::Task
       tree.SetAlias("sector", "int(cru/10)");
       mDebugStream->Close();
       mDebugStream.reset(nullptr);
+    }
+    if (mRawOutputFile.is_open()) {
       mRawOutputFile.close();
     }
   }
@@ -418,11 +437,11 @@ class IDCToVectorDevice : public o2::framework::Task
       }
 
       if (packetsInTF != infVec.size()) {
-        LOGP(error, "IDC CRU {:3}: number of IDC packets {} does not match max over all CRUs {} in TF {}", cru, packetsInTF, infVec.size(), tfCounter);
+        LOGP(error, "IDC CRU {:3}: number of IDC packets {} does not match max over all CRUs {} in TF {}", cru, infVec.size(), packetsInTF, tfCounter);
         hasErrors = true;
       }
 
-      if (!std::equal(infVecComp->begin(), infVecComp->end(), infVec.begin())) {
+      if (!std::equal(infVecComp->begin(), infVecComp->end(), infVec.begin(), infVec.end())) {
         LOGP(warning, "IDC CRU {:3}: mismatch in orbit numbers", cru);
         hasErrors = true;
       }

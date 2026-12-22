@@ -111,9 +111,6 @@ class IDCGroup : public IDCGroupHelperRegion
   std::vector<float> mIDCsGrouped{}; ///< grouped and averaged IDC values for n integration intervals for one CRU
   const unsigned short mCRU{};       ///< cru of grouped IDCs
 
-  /// calculate and return 1D-IDCs for a vector of IDCs
-  static std::vector<float> get1DIDCs(const std::vector<float> idc, const unsigned int nIntervals, const unsigned int nIDCsPerIntegrationInterval, const unsigned short cru, const bool normalize, const CalDet<PadFlags>* flagMap);
-
   ClassDefNV(IDCGroup, 1)
 };
 

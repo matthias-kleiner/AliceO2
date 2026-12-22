@@ -51,8 +51,8 @@ class TPCFactorizeIDCSpec : public o2::framework::Task
  public:
   TPCFactorizeIDCSpec(const std::vector<uint32_t>& crus, const unsigned int timeframes, const unsigned int timeframesDeltaIDC, std::array<unsigned char, Mapper::NREGIONS> groupPads,
                       std::array<unsigned char, Mapper::NREGIONS> groupRows, std::array<unsigned char, Mapper::NREGIONS> groupLastRowsThreshold,
-                      std::array<unsigned char, Mapper::NREGIONS> groupLastPadsThreshold, const unsigned int groupPadsSectorEdges, const IDCDeltaCompression compression, const bool usePrecisetimeStamp, const bool sendOutputFFT, const bool sendCCDB, const int lane, const std::vector<o2::tpc::Side>& sides, const int nTFsBuffer)
-    : mCRUs{crus}, mIDCFactorization{timeframes, timeframesDeltaIDC, crus}, mIDCGrouping{groupPads, groupRows, groupLastRowsThreshold, groupLastPadsThreshold, groupPadsSectorEdges}, mCompressionDeltaIDC{compression}, mUsePrecisetimeStamp{usePrecisetimeStamp}, mSendOutFFT{sendOutputFFT}, mSendOutCCDB{sendCCDB}, mLaneId{lane}, mSides{sides}, mNTFsBuffer{nTFsBuffer} {};
+                      std::array<unsigned char, Mapper::NREGIONS> groupLastPadsThreshold, const unsigned int groupPadsSectorEdges, const IDCDeltaCompression compression, const bool usePrecisetimeStamp, const bool sendOutputScaler, const bool sendCCDB, const int lane, const std::vector<o2::tpc::Side>& sides, const int nTFsBuffer)
+    : mCRUs{crus}, mIDCFactorization{timeframes, timeframesDeltaIDC, crus}, mIDCGrouping{groupPads, groupRows, groupLastRowsThreshold, groupLastPadsThreshold, groupPadsSectorEdges}, mCompressionDeltaIDC{compression}, mUsePrecisetimeStamp{usePrecisetimeStamp}, mSendOutScaler{sendOutputScaler}, mSendOutCCDB{sendCCDB}, mLaneId{lane}, mSides{sides}, mNTFsBuffer{nTFsBuffer} {};
 
   void init(o2::framework::InitContext& ic) final
   {
@@ -96,8 +96,15 @@ class TPCFactorizeIDCSpec : public o2::framework::Task
     }
 
     const auto currTF = processing_helpers::getCurrentTF(pc);
-    if ((mTFFirst == -1) && pc.inputs().isValid("firstTF")) {
-      mTFFirst = pc.inputs().get<long>("firstTF");
+    if (pc.inputs().isValid("firstTF")) {
+      const auto firstTF = pc.inputs().get<long>("firstTF");
+      if ((mTFFirst != -1) && (mTFFirst != firstTF)) {
+        // data of the last aggregation interval got lost: process the received data now, otherwise the data of the new aggregation interval would be assigned to the last one
+        LOGP(warning, "Start of new aggregation interval (first TF {}) received, but only {} out of {} CRUs were received for the last one (first TF {}). Processing the last aggregation interval", firstTF, mProcessedCRUs, mCRUs.size() * mIDCFactorization.getNTimeframes(), mTFFirst);
+        factorizeIDCs();
+        sendOutput(pc.outputs());
+      }
+      mTFFirst = firstTF;
     }
 
     if (mTFFirst == -1) {
@@ -140,7 +147,8 @@ class TPCFactorizeIDCSpec : public o2::framework::Task
       mIDCFactorization.setIDCs(std::move(data), cru, relTF);
     }
 
-    if (mProcessedCRUs == mCRUs.size() * mIDCFactorization.getNTimeframes()) {
+    // use >= instead of == as several inputs can be processed in one call: in case more inputs than expected were received, the IDCs would never be processed otherwise
+    if (mProcessedCRUs >= mCRUs.size() * mIDCFactorization.getNTimeframes()) {
       LOGP(info, "ProcessedTFs: {}   currTF: {}  relTF: {}  OrbitResetTime: {} orbits per TF: {}", mProcessedCRUs / mCRUs.size(), currTF, relTF, mTFInfo.first, mTFInfo.second);
       factorizeIDCs();
       sendOutput(pc.outputs());
@@ -149,17 +157,17 @@ class TPCFactorizeIDCSpec : public o2::framework::Task
 
   void endOfStream(o2::framework::EndOfStreamContext& ec) final
   {
-    factorizeIDCs();
-    sendOutput(ec.outputs());
+    // process the remaining data
+    if (mProcessedCRUs > 0) {
+      factorizeIDCs(true);
+      sendOutput(ec.outputs());
+    }
     ec.services().get<ControlService>().readyToQuit(QuitRequest::Me);
   }
 
-  static constexpr header::DataDescription getDataDescriptionIDC0() { return header::DataDescription{"IDC0"}; }
   static constexpr header::DataDescription getDataDescriptionIDC0Mean() { return header::DataDescription{"IDC0MEAN"}; }
   static constexpr header::DataDescription getDataDescriptionIDC1() { return header::DataDescription{"IDC1"}; }
-  static constexpr header::DataDescription getDataDescriptionTimeStamp() { return header::DataDescription{"FOURIERTS"}; }
-  static constexpr header::DataDescription getDataDescriptionIntervals() { return header::DataDescription{"INTERVALS"}; }
-  static constexpr header::DataDescription getDataDescriptionIDCDelta() { return header::DataDescription{"IDCDELTA"}; }
+  static constexpr header::DataDescription getDataDescriptionTimeStamp() { return header::DataDescription{"IDC1TS"}; }
   static constexpr header::DataDescription getDataDescriptionLane() { return header::DataDescription{"IDCLANE"}; }
 
   // for CCDB
@@ -178,14 +186,14 @@ class TPCFactorizeIDCSpec : public o2::framework::Task
   IDCAverageGroup<IDCAverageGroupTPC> mIDCGrouping; ///< object for averaging and grouping of the IDCs
   const IDCDeltaCompression mCompressionDeltaIDC{}; ///< compression type for IDC Delta
   const bool mUsePrecisetimeStamp{true};            ///< use precise time stamp when writing to CCDB
-  const bool mSendOutFFT{false};                    ///<  flag if the output will be send for the FFT
+  const bool mSendOutScaler{false};                 ///< flag if the output will be send for the creation of the TPC scalers
   bool mSendOutCCDB{false};                         ///< sending the outputs for ccdb populator
   long mTFFirst{-1};                                ///< first TF of current aggregation interval
   bool mUpdateGroupingPar{true};                    ///< flag to set if grouping parameters should be updated or not
   const int mLaneId{0};                             ///< the id of the current process within the parallel pipeline
   std::vector<Side> mSides{};                       ///< processed TPC sides
   const int mNTFsBuffer{1};                         ///< number of TFs for which the IDCs will be buffered
-  std::unique_ptr<CalDet<PadFlags>> mPadFlagsMap;   ///< status flag for each pad (i.e. if the pad is dead). This map is buffered to check if something changed, when a new map is created
+  IDCDelta<float> mIDCDeltaBuffer{};                ///< buffer for the ungrouped IDCDelta of one chunk, which is reused for all chunks to avoid allocating and initializing the memory for each chunk
   int mNOrbitsIDC{12};                              ///< Number of orbits over which the IDCs are integrated.
   bool mDumpIDC0{false};                            ///< Dump IDC0 to file
   bool mDumpIDC1{false};                            ///< Dump IDC1 to file
@@ -206,29 +214,40 @@ class TPCFactorizeIDCSpec : public o2::framework::Task
 
   void sendOutput(DataAllocator& output)
   {
+    if (mIDCFactorization.getNIntegrationIntervals() == 0) {
+      LOGP(warning, "No IDCs received for current aggregation interval. Not sending any output");
+      reset();
+      return;
+    }
+
     using timer = std::chrono::high_resolution_clock;
     const auto offsetCCDB = mOffsetCCDB ? o2::ccdb::CcdbObjectInfo::HOUR : 0;
     const long timeStampEnd = offsetCCDB + mTimestampStart + mNOrbitsIDC * mIDCFactorization.getNIntegrationIntervals() * o2::constants::lhc::LHCOrbitMUS * 0.001;
     LOGP(info, "Setting time stamp range from {} to {} for writing to CCDB with an offset of {}", mTimestampStart, timeStampEnd, offsetCCDB);
 
-    // sending output to FFT
-    if (mSendOutFFT) {
+    // sending output for the creation of the TPC scalers
+    if (mSendOutScaler) {
       for (const auto side : mSides) {
         const unsigned int iSide = static_cast<unsigned int>(side);
-        LOGP(info, "Sending IDC1 for side {} of size {}", iSide, mIDCFactorization.getIDCOneVec(side).size());
-        output.snapshot(Output{gDataOriginTPC, getDataDescriptionIDC1(), header::DataHeader::SubSpecificationType{iSide}}, mIDCFactorization.getIDCOneVec(side));
-
-        // calculating mean of IDC0 for the IDC scalers
+        // calculating mean of IDC0 for the IDC scalers: -1 in case there are no pads with data for this side
         const float mean = o2::tpc::IDCCCDBHelper<float>::getMeanIDC0(side, mIDCFactorization.getIDCZero(side), mIDCFactorization.getPadStatusMapPtr());
+        const bool hasData = (mean != -1);
+        if (!hasData) {
+          LOGP(warning, "No data for side {}. Sending empty IDC1", iSide);
+        }
+        const auto& idcOne = mIDCFactorization.getIDCOneVec(side);
+        LOGP(info, "Sending IDC1 for side {} of size {}", iSide, hasData ? idcOne.size() : 0);
+        output.snapshot(Output{gDataOriginTPC, getDataDescriptionIDC1(), header::DataHeader::SubSpecificationType{iSide}}, hasData ? idcOne : std::vector<float>{});
         LOGP(info, "Sending mean of: {}", mean);
         output.snapshot(Output{gDataOriginTPC, getDataDescriptionIDC0Mean(), header::DataHeader::SubSpecificationType{iSide}}, mean);
       }
       output.snapshot(Output{gDataOriginTPC, getDataDescriptionTimeStamp()}, std::vector<long>{mTimestampStart, timeStampEnd});
-      output.snapshot(Output{gDataOriginTPC, getDataDescriptionIntervals()}, mIDCFactorization.getIntegrationIntervalsPerTF());
       output.snapshot(Output{gDataOriginTPC, getDataDescriptionLane()}, mLaneId);
     }
 
-    if (mSendOutCCDB && (timeStampEnd > mTimestampStart)) {
+    if (mSendOutCCDB && (mTimestampStart <= 0) && (timeStampEnd > mTimestampStart)) {
+      LOGP(error, "Start time stamp {} is not valid (orbit reset time not received?). Not writing IDCs to CCDB", mTimestampStart);
+    } else if (mSendOutCCDB && (timeStampEnd > mTimestampStart)) {
       for (int iSide = 0; iSide < mSides.size(); ++iSide) {
         const Side side = mSides[iSide];
         LOGP(info, "Writing IDCs to CCDB for Side {}", static_cast<int>(side));
@@ -242,7 +261,6 @@ class TPCFactorizeIDCSpec : public o2::framework::Task
           LOGP(info, "Sending object {} / {} of size {} bytes, valid for {} : {} ", ccdbInfo.getPath(), ccdbInfo.getFileName(), image->size(), ccdbInfo.getStartValidityTimestamp(), ccdbInfo.getEndValidityTimestamp());
           output.snapshot(Output{o2::calibration::Utils::gDataOriginCDBPayload, getDataDescriptionCCDBGroupingPar(), 0}, *image.get());
           output.snapshot(Output{o2::calibration::Utils::gDataOriginCDBWrapper, getDataDescriptionCCDBGroupingPar(), 0}, ccdbInfo);
-          mUpdateGroupingPar = false; // write grouping parameters only once
         }
 
         auto start = timer::now();
@@ -267,33 +285,25 @@ class TPCFactorizeIDCSpec : public o2::framework::Task
         LOGP(info, "IDC1 CCDB time: {}", time.count());
         totalTime += time.count();
 
-        auto padStatusMap = mIDCFactorization.getPadStatusMap();
-        if (padStatusMap && iSide == 0) {
+        // the pad status map is kept in mIDCFactorization as it is still needed for the calculation of IDCDelta
+        const CalDet<PadFlags>* padStatusMap = mIDCFactorization.getPadStatusMapPtr();
+        if (padStatusMap && (iSide == 0) && mEnableWritingPadStatusMap) {
           start = timer::now();
-
-          // store map in case it is no nullptr
-          if (mEnableWritingPadStatusMap) {
-            long timeStampEndOffsPad = 0;
-            if (mStatusMapOffsSec > 0) {
-              timeStampEndOffsPad = mStatusMapOffsSec * 1000;
-            } else if (mStatusMapOffsNSlot > 0) {
-              const long length = timeStampEnd - mTimestampStart;
-              timeStampEndOffsPad = mStatusMapOffsNSlot * length;
-            }
-
-            mPadFlagsMap = std::move(padStatusMap);
-            LOGP(info, "Writing pad status map to CCDB with an offset of {}.", timeStampEndOffsPad);
-            o2::ccdb::CcdbObjectInfo ccdbInfoPadFlags(CDBTypeMap.at(sideA ? CDBType::CalIDCPadStatusMapA : CDBType::CalIDCPadStatusMapC), std::string{}, std::string{}, std::map<std::string, std::string>{}, mTimestampStart, timeStampEnd + timeStampEndOffsPad);
-            auto imageFlagMap = o2::ccdb::CcdbApi::createObjectImage(mPadFlagsMap.get(), &ccdbInfoPadFlags);
-            LOGP(info, "Sending object {} / {} of size {} bytes, valid for {} : {} ", ccdbInfoPadFlags.getPath(), ccdbInfoPadFlags.getFileName(), imageFlagMap->size(), ccdbInfoPadFlags.getStartValidityTimestamp(), ccdbInfoPadFlags.getEndValidityTimestamp());
-            output.snapshot(Output{o2::calibration::Utils::gDataOriginCDBPayload, getDataDescriptionCCDBIDCPadFlag(), 0}, *imageFlagMap.get());
-            output.snapshot(Output{o2::calibration::Utils::gDataOriginCDBWrapper, getDataDescriptionCCDBIDCPadFlag(), 0}, ccdbInfoPadFlags);
-            LOGP(info, "Pad status map written to CCDB");
-            stop = timer::now();
-            time = stop - start;
-            LOGP(info, "Pad status map CCDB time: {}", time.count());
-            totalTime += time.count();
+          long timeStampEndOffsPad = 0;
+          if (mStatusMapOffsSec > 0) {
+            timeStampEndOffsPad = mStatusMapOffsSec * 1000;
+          } else if (mStatusMapOffsNSlot > 0) {
+            const long length = timeStampEnd - mTimestampStart;
+            timeStampEndOffsPad = mStatusMapOffsNSlot * length;
           }
+
+          LOGP(info, "Writing pad status map to CCDB with an offset of {}.", timeStampEndOffsPad);
+          o2::ccdb::CcdbObjectInfo ccdbInfoPadFlags(CDBTypeMap.at(sideA ? CDBType::CalIDCPadStatusMapA : CDBType::CalIDCPadStatusMapC), std::string{}, std::string{}, std::map<std::string, std::string>{}, mTimestampStart, timeStampEnd + timeStampEndOffsPad);
+          auto imageFlagMap = o2::ccdb::CcdbApi::createObjectImage(padStatusMap, &ccdbInfoPadFlags);
+          LOGP(info, "Sending object {} / {} of size {} bytes, valid for {} : {} ", ccdbInfoPadFlags.getPath(), ccdbInfoPadFlags.getFileName(), imageFlagMap->size(), ccdbInfoPadFlags.getStartValidityTimestamp(), ccdbInfoPadFlags.getEndValidityTimestamp());
+          output.snapshot(Output{o2::calibration::Utils::gDataOriginCDBPayload, getDataDescriptionCCDBIDCPadFlag(), 0}, *imageFlagMap.get());
+          output.snapshot(Output{o2::calibration::Utils::gDataOriginCDBWrapper, getDataDescriptionCCDBIDCPadFlag(), 0}, ccdbInfoPadFlags);
+          LOGP(info, "Pad status map written to CCDB");
           stop = timer::now();
           time = stop - start;
           LOGP(info, "Pad status map CCDB time: {}", time.count());
@@ -303,15 +313,28 @@ class TPCFactorizeIDCSpec : public o2::framework::Task
         if (!mDisableIDCDelta || mDumpIDCDeltaCalibData) {
           start = timer::now();
           for (unsigned int iChunk = 0; iChunk < mIDCFactorization.getNChunks(side); ++iChunk) {
+            const auto nIntervalsStart = mIDCFactorization.getNIntegrationIntervalsToChunk(iChunk);
+            const auto nIntervalsChunk = mIDCFactorization.getNIntegrationIntervalsInChunk(iChunk);
+            if (nIntervalsChunk == 0) {
+              continue; // no data at the end of the run
+            }
+
+            // calculate the IDCDelta only for the current chunk: avoids storing the IDCDelta for all chunks at the same time
+            auto startDelta = timer::now();
+            mIDCFactorization.calcIDCDelta(side, iChunk, mIDCDeltaBuffer);
             auto startGrouping = timer::now();
-            mIDCGrouping.setIDCs(std::move(mIDCFactorization).getIDCDeltaUncompressed(iChunk, side), side);
-            mIDCGrouping.processIDCs(mIDCFactorization.getUsePadStatusMap() ? mPadFlagsMap.get() : nullptr);
+            time = startGrouping - startDelta;
+            LOGP(info, "IDCDelta calculation time: {}", time.count());
+
+            mIDCGrouping.setIDCs(std::move(mIDCDeltaBuffer), side);
+            mIDCGrouping.processIDCs(mIDCFactorization.getUsePadStatusMap() ? padStatusMap : nullptr);
             auto stopGrouping = timer::now();
             time = stopGrouping - startGrouping;
             LOGP(info, "Averaging and grouping time: {}", time.count());
 
-            const long timeStampStartDelta = mTimestampStart + mNOrbitsIDC * mIDCFactorization.getNIntegrationIntervalsToChunk(iChunk) * o2::constants::lhc::LHCOrbitMUS * 0.001;
-            const long timeStampEndDelta = offsetCCDB + timeStampStartDelta + mNOrbitsIDC * mIDCFactorization.getNIntegrationIntervalsInChunk(iChunk) * o2::constants::lhc::LHCOrbitMUS * 0.001;
+            // the end of a chunk has to be the same as the start of the next chunk to avoid gaps due to the rounding to ms
+            const long timeStampStartDelta = mTimestampStart + mNOrbitsIDC * nIntervalsStart * o2::constants::lhc::LHCOrbitMUS * 0.001;
+            const long timeStampEndDelta = offsetCCDB + mTimestampStart + mNOrbitsIDC * (nIntervalsStart + nIntervalsChunk) * o2::constants::lhc::LHCOrbitMUS * 0.001;
             o2::ccdb::CcdbObjectInfo ccdbInfoIDCDelta(CDBTypeMap.at(sideA ? CDBType::CalIDCDeltaA : CDBType::CalIDCDeltaC), std::string{}, std::string{}, std::map<std::string, std::string>{}, timeStampStartDelta, timeStampEndDelta);
 
             if (mDumpIDCDelta) {
@@ -379,24 +402,34 @@ class TPCFactorizeIDCSpec : public o2::framework::Task
             auto stopCCDBIDCDelta = timer::now();
             time = stopCCDBIDCDelta - startCCDBIDCDelta;
             LOGP(info, "Compression and CCDB object creation time: {}", time.count());
+
+            // get back the memory of the ungrouped IDCDelta to reuse it for the next chunk
+            mIDCDeltaBuffer = std::move(mIDCGrouping).getIDCUngroupData();
           }
 
           stop = timer::now();
           time = stop - start;
           LOGP(info, "IDCDelta CCDB time: {}", time.count());
+          totalTime += time.count();
         }
-        totalTime += time.count();
         LOGP(info, "CCDB object creation done. Total time: {}", totalTime);
       }
+      mUpdateGroupingPar = false; // write grouping parameters only once for each side
     }
 
     // reseting aggregated IDCs. This is done for safety, but if all data is received in the next aggregation interval it isnt necessary... remove it?
     LOGP(info, "Everything done! Clearing memory...");
+    reset();
+    LOGP(info, "Everything cleared. Waiting for new data to arrive.");
+  }
+
+  /// reset the data for the next aggregation interval
+  void reset()
+  {
     mIDCFactorization.reset();
     mTimestampStart = 0;
     mTFFirst = -1;
-    mProcessedCRUs = 0; // reset processed TFs for next aggregation interval
-    LOGP(info, "Everything cleared. Waiting for new data to arrive.");
+    mProcessedCRUs = 0;
   }
 
   void setTimeStampCCDB(const long relTF, o2::framework::ProcessingContext& pc)
@@ -411,7 +444,8 @@ class TPCFactorizeIDCSpec : public o2::framework::Task
     LOGP(info, "setting time stamp reset reference to: {}, at tfCounter: {}, firstTForbit: {}, NHBFPerTF: {}, relTF: {}, nOrbitsOffset: {}", mTFInfo.first, tinfo.tfCounter, tinfo.firstTForbit, mTFInfo.second, relTF, nOrbitsOffset);
   }
 
-  void factorizeIDCs()
+  /// \param endOfRun no more data will be received: the aggregation interval ends with the last received TF
+  void factorizeIDCs(const bool endOfRun = false)
   {
     if (mDumpIDCs) {
       LOGP(info, "dumping aggregated and factorized IDCs to file for mTFFirst {}", mTFFirst);
@@ -420,8 +454,8 @@ class TPCFactorizeIDCSpec : public o2::framework::Task
       mIDCFactorization.dumpLargeObjectToFile(fmt::format("{}Factorized_TF_{:02}_TS_{}.root", getCurrentType(), mTFFirst, mTimestampStart).data());
     }
 
-    const bool calcDeltas = mDumpIDCDeltaCalibData || !mDisableIDCDelta;
-    mIDCFactorization.factorizeIDCs(true, calcDeltas); // calculate DeltaIDC, 0D-IDC, 1D-IDC
+    // calculate 0D-IDC, 1D-IDC. The DeltaIDC are calculated in sendOutput() for each chunk separately to reduce the memory consumption and to reuse the memory of the previous chunk
+    mIDCFactorization.factorizeIDCs(true, false, endOfRun);
 
     if (mDumpIDC0) {
       LOGP(info, "dumping IDC Zero to file");
@@ -443,7 +477,7 @@ class TPCFactorizeIDCSpec : public o2::framework::Task
   std::string getCurrentType() const { return "IDC"; }
 };
 
-DataProcessorSpec getTPCFactorizeIDCSpec(const int lane, const std::vector<uint32_t>& crus, const unsigned int timeframes, const unsigned int timeframesDeltaIDC, const IDCDeltaCompression compression, const bool usePrecisetimeStamp, const bool sendOutputFFT, const bool sendCCDB, const int nTFsBuffer = 1)
+DataProcessorSpec getTPCFactorizeIDCSpec(const int lane, const std::vector<uint32_t>& crus, const unsigned int timeframes, const unsigned int timeframesDeltaIDC, const IDCDeltaCompression compression, const bool usePrecisetimeStamp, const bool sendOutputScaler, const bool sendCCDB, const int nTFsBuffer = 1)
 {
   const auto sides = o2::tpc::IDCFactorization::getSides(crus);
 
@@ -461,13 +495,12 @@ DataProcessorSpec getTPCFactorizeIDCSpec(const int lane, const std::vector<uint3
     outputSpecs.emplace_back(ConcreteDataTypeMatcher{o2::calibration::Utils::gDataOriginCDBWrapper, TPCFactorizeIDCSpec::getDataDescriptionCCDBIDCPadFlag()}, Lifetime::Sporadic);
   }
 
-  if (sendOutputFFT) {
+  if (sendOutputScaler) {
     for (auto side : sides) {
       outputSpecs.emplace_back(ConcreteDataMatcher{gDataOriginTPC, TPCFactorizeIDCSpec::getDataDescriptionIDC1(), header::DataHeader::SubSpecificationType{side}}, Lifetime::Sporadic);
       outputSpecs.emplace_back(ConcreteDataMatcher{gDataOriginTPC, TPCFactorizeIDCSpec::getDataDescriptionIDC0Mean(), header::DataHeader::SubSpecificationType{side}}, Lifetime::Sporadic);
     }
     outputSpecs.emplace_back(ConcreteDataMatcher{gDataOriginTPC, TPCFactorizeIDCSpec::getDataDescriptionTimeStamp(), header::DataHeader::SubSpecificationType{0}}, Lifetime::Sporadic);
-    outputSpecs.emplace_back(ConcreteDataMatcher{gDataOriginTPC, TPCFactorizeIDCSpec::getDataDescriptionIntervals(), header::DataHeader::SubSpecificationType{0}}, Lifetime::Sporadic);
     outputSpecs.emplace_back(ConcreteDataMatcher{gDataOriginTPC, TPCFactorizeIDCSpec::getDataDescriptionLane(), header::DataHeader::SubSpecificationType{0}}, Lifetime::Sporadic);
   }
 
@@ -494,7 +527,7 @@ DataProcessorSpec getTPCFactorizeIDCSpec(const int lane, const std::vector<uint3
     fmt::format("tpc-factorize-{}-{:02}", type, lane).data(),
     inputSpecs,
     outputSpecs,
-    AlgorithmSpec{adaptFromTask<TPCFactorizeIDCSpec>(crus, timeframes, timeframesDeltaIDC, groupPads, groupRows, groupLastRowsThreshold, groupLastPadsThreshold, groupPadsSectorEdges, compression, usePrecisetimeStamp, sendOutputFFT, sendCCDB, lane, sides, nTFsBuffer)},
+    AlgorithmSpec{adaptFromTask<TPCFactorizeIDCSpec>(crus, timeframes, timeframesDeltaIDC, groupPads, groupRows, groupLastRowsThreshold, groupLastPadsThreshold, groupPadsSectorEdges, compression, usePrecisetimeStamp, sendOutputScaler, sendCCDB, lane, sides, nTFsBuffer)},
     Options{{"gainMapFile", VariantType::String, "", {"file to reference gain map, which will be used for correcting the cluster charge"}},
             {"enablePadStatusMap", VariantType::Bool, false, {"Enabling the usage of the pad-by-pad status map during factorization."}},
             {"enableWritingPadStatusMap", VariantType::Bool, false, {"Write the pad status map to CCDB."}},

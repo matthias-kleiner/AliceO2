@@ -20,6 +20,7 @@
 
 #include <vector>
 #include "Rtypes.h"
+#include "TPCBase/CalDet.h"
 #include "TPCBase/Mapper.h"
 #include "TPCCalibration/IDCContainer.h"
 #include "TPCCalibration/IDCGroupHelperSector.h"
@@ -29,9 +30,6 @@
 
 namespace o2::tpc
 {
-
-template <class T>
-class CalDet;
 
 struct IDCFactorizeSplit {
   std::array<std::vector<float>, CRU::MaxCRU> idcs{};
@@ -54,7 +52,7 @@ class IDCFactorization : public IDCGroupHelperSector
   /// constructor for creating and object without grouped input IDCs
   /// \param timeFrames number of time frames which will be stored
   /// \param timeframesDeltaIDC number of time frames stored for each DeltaIDC object
-  IDCFactorization(const unsigned int timeFrames, const unsigned int timeframesDeltaIDC, const std::vector<uint32_t>& crus) : IDCFactorization(std::array<unsigned char, Mapper::NREGIONS>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, std::array<unsigned char, Mapper::NREGIONS>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, std::array<unsigned char, Mapper::NREGIONS>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, std::array<unsigned char, Mapper::NREGIONS>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, 0, timeFrames, timeframesDeltaIDC, crus){};
+  IDCFactorization(const unsigned int timeFrames, const unsigned int timeframesDeltaIDC, const std::vector<uint32_t>& crus) : IDCFactorization(std::array<unsigned char, Mapper::NREGIONS>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, std::array<unsigned char, Mapper::NREGIONS>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, std::array<unsigned char, Mapper::NREGIONS>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, std::array<unsigned char, Mapper::NREGIONS>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, 0, timeFrames, timeframesDeltaIDC, crus) {};
 
   /// default constructor for ROOT I/O
   IDCFactorization() = default;
@@ -74,7 +72,8 @@ class IDCFactorization : public IDCGroupHelperSector
   /// calculate \Delta I(r,\phi,t) = I(r,\phi,t) / ( I_0(r,\phi) * I_1(t) )
   /// \param norm normalize IDCs to pad size
   /// \param calcDeltas calculate the \Delta I(r,\phi,t) currents
-  void factorizeIDCs(const bool norm, const bool calcDeltas);
+  /// \param endOfRun no more data are expected: TFs without data at the end of the aggregation interval are not used
+  void factorizeIDCs(const bool norm, const bool calcDeltas, const bool endOfRun = false);
 
   /// calculate I_0(r,\phi) = <I(r,\phi,t)>_t
   /// \param norm normalize IDCs to pad area
@@ -106,9 +105,13 @@ class IDCFactorization : public IDCGroupHelperSector
   /// calculate \Delta I(r,\phi,t) = I(r,\phi,t) / ( I_0(r,\phi) * I_1(t) )
   void calcIDCDelta();
 
-  /// calculate I_1(t) = <I(r,\phi,t) / I_0(r,\phi)>_{r,\phi}
-  template <typename DataVec>
-  static void calcIDCOne(const DataVec& idcsData, const int idcsPerCRU, const int integrationIntervalOffset, const unsigned int indexOffset, const CRU cru, std::vector<std::vector<float>>& idcOneTmp, const IDCZero* idcZero, const CalDet<PadFlags>* flagMap = nullptr, const bool usePadStatusMap = false);
+  /// calculate \Delta I(r,\phi,t) = I(r,\phi,t) / ( I_0(r,\phi) * I_1(t) ) for one side and one chunk.
+  /// IDC0 and IDC1 have to be calculated before (see factorizeIDCs()).
+  /// All values of the output are overwritten: the output can be reused for all chunks to avoid allocating and initializing the memory for each chunk
+  /// \param side TPC side
+  /// \param chunk chunk of Delta IDC
+  /// \param idcDelta output Delta IDCs
+  void calcIDCDelta(const Side side, const unsigned int chunk, IDCDelta<float>& idcDelta) const;
 
   /// \return returns the stored grouped and integrated IDC
   /// \param sector sector
@@ -343,14 +346,10 @@ class IDCFactorization : public IDCGroupHelperSector
   /// dump IDCDelta to a TTree
   void dumpIDCDeltaToTree(const Side side, const int chunk = 0, const char* outFileName = "IDCDeltaTree.root");
 
-  /// \returns vector containing the number of integration intervals for each stored TF (dropped TFs not taken into account)
-  /// \param cru cru which is used for the lookup (cru=-1: automatic cru lookup)
-  std::vector<unsigned int> getIntegrationIntervalsPerTF(const int cru = -1) const;
-
   /// \returns vector containing the number of integration intervals for each stored TF (dropped TFs taken into account)
   std::vector<unsigned int> getAllIntegrationIntervalsPerTF() const;
 
-  /// resetting aggregated IDCs
+  /// resetting aggregated IDCs and releasing the memory
   void reset();
 
   /// setting a gain map from a file

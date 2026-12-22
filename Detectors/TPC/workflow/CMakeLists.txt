@@ -133,14 +133,9 @@ o2_add_executable(sac-distribute
                   SOURCES src/tpc-distribute-sac.cxx
                   PUBLIC_LINK_LIBRARIES O2::TPCWorkflow)
 
-o2_add_executable(idc-ft-aggregator
+o2_add_executable(idc-scaler
                   COMPONENT_NAME tpc
-                  SOURCES src/tpc-fouriertransform-aggregator.cxx
-                  PUBLIC_LINK_LIBRARIES O2::TPCWorkflow)
-
-o2_add_executable(idc-ft-epn
-                  COMPONENT_NAME tpc
-                  SOURCES src/tpc-fouriertransform-epn.cxx
+                  SOURCES src/tpc-idc-scaler.cxx
                   PUBLIC_LINK_LIBRARIES O2::TPCWorkflow)
 
 o2_add_executable(idc-factorize
@@ -193,9 +188,9 @@ o2_add_executable(calibrator-dedx
                   SOURCES src/tpc-calibrator-dEdx.cxx
                   PUBLIC_LINK_LIBRARIES O2::TPCWorkflow)
 
-o2_add_executable(idc-test-ft
+o2_add_executable(idc-test-generator
                 COMPONENT_NAME tpc
-                SOURCES test/test_ft_EPN_Aggregator.cxx
+                SOURCES test/test_idc_generator.cxx
                 PUBLIC_LINK_LIBRARIES O2::TPCWorkflow)
 
 o2_add_executable(cmv-test-generator

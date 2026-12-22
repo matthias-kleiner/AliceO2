@@ -16,20 +16,16 @@ Brief instruction on how to run the `IDC` workflow on the FLPs and the aggregato
 ## FLPs
 
 The `IDC`s are integrated on the CRUs and converted to a `std::vector<float>` using the `o2-tpc-idc-to-vector` workflow.
-The `IDC1` are used for the fourier transform and the resulting coefficients as an input for the space-charge correction.
-For the synchronous reconstruction the `IDC1` are calculated on the FLPs using the `o2-tpc-idc-flp` workflow and send to the EPNs for the FFT.
-The FFT is performed on the EPNs by the `o2-tpc-idc-ft-epn` workflow. Additionally the `IDC`s are send to an aggregator for performing the factorization of the `IDC`s for a given calibration interval and afterwards performing the FFT. The factorized `IDC`s (`IDC0`, `IDC1`, `IDCDelta`) and the fourier coefficients can then be stored in the CCDB.
+The `o2-tpc-idc-flp` workflow buffers the `IDC`s and sends them to an aggregator, which performs the factorization of the `IDC`s for a given calibration interval and creates the TPC scalers from the `IDC1` and the mean `IDC0`. The factorized `IDC`s (`IDC0`, `IDC1`, `IDCDelta`) and the TPC scalers can then be stored in the CCDB.
 
-#### `IDC1` on FLPs
-Parallelisation can be archieved by splitting the CRUs on an FLP to an own device using `--lanes ` or by using time lanes `--time-lanes`:
+#### Buffering of the `IDC`s on the FLPs
+The `IDC`s of several TFs are buffered to reduce the number of messages which are sent to the aggregator. The buffers have fixed boundaries (TF 1 to n, n+1 to 2n, ...), which are the same for all FLPs. Lost data are filled with -1. The same number of TFs has to be set for the `o2-tpc-idc-distribute` and `o2-tpc-idc-factorize` workflows. Parallelisation can be achieved by splitting the CRUs on an FLP to several devices using `--lanes`. Time lanes (`--time-lanes`) can only be used without buffering:
 
 ```bash
-o2-tpc-idc-flp                       \ # calculation of `IDC1`
---lanes 2                            \ # crus of the FLP will be split to two parallel processes
---time-lanes 1                       \ # number of time lanes
---disableIDC0CCDB true               \ # do not load the `IDC0` from the CCDB which will be used for normalization of the `IDC`s
---crus ${crus}                       \ # expected CRUs
---enable-synchronous-processing true \ # enable `IDC1` calculation
+o2-tpc-idc-flp       \
+--crus ${crus}       \ # expected CRUs
+--lanes 1            \ # number of devices to which the CRUs of the FLP are split
+--n-TFs-buffer 100   \ # number of TFs which are buffered
 ```
 
 #### Output proxy
@@ -45,13 +41,13 @@ o2-dpl-output-proxy                                                             
 
 ## Aggregator
 
-On the aggregator node the `IDC`s from the FLPs are received by an input proxy and aggregated until data from all defined CRUs have been received. After the `IDC`s for a given number of TFs are received, the factorization of the `IDC`s, the averaging/grouping of the factorized `IDCDelta` and the FFT of the factorized `IDC1` is performed. The factorized `IDC`s, the grouping parameters and the fourier coefficients can be stored in the CCDB using the `o2-calibration-ccdb-populator-workflow` workflow.
+On the aggregator node the `IDC`s from the FLPs are received by an input proxy and aggregated until data from all defined CRUs have been received. After the `IDC`s for a given number of TFs are received, the factorization of the `IDC`s, the averaging/grouping of the factorized `IDCDelta` and the creation of the TPC scalers is performed. The factorized `IDC`s, the grouping parameters and the TPC scalers can be stored in the CCDB using the `o2-calibration-ccdb-populator-workflow` workflow.
 
 #### Set global parameters for the workflow:
 ```bash
 crus="0-359"                # expect data from all CRUs from FLPs
 lanes=2                     # number of parallel devices for the factorization (min. 2 devices should be used)
-nTFs=1000                   # number of TFs which will be used for the factorization and the Fourier transform
+nTFs=1000                   # number of TFs which will be used for the factorization
 url="http://localhost:8080" # CCDB URI: for local CCDB or use "http://ccdb-test.cern.ch:8080"
 ```
 
@@ -93,18 +89,16 @@ o2-tpc-idc-factorize                \
 --nthreads-IDC-factorization 8      \ # number of threads used for the factorization
 --enablePadStatusMap true           \ # perform outlier filtering using the `IDC0`
 --enable-CCDB-output true           \ # enable creation/sending of CCDB output + grouping of `IDCDelta`
---sendOutputFFT true                \ # send the output to the `o2-tpc-idc-ft-aggregator`
+--sendOutputScaler true             \ # send `IDC1` and the mean `IDC0` to the `o2-tpc-idc-scaler`
 ```
 
-#### FFT
-Receive `IDC1` from the `o2-tpc-idc-factorize` and perform the FFT of `IDC1`:
+#### TPC scalers
+Receive `IDC1` and the mean `IDC0` from the `o2-tpc-idc-factorize` and create the TPC scalers:
 
 ```bash
-o2-tpc-idc-ft-aggregator \
---rangeIDC 200           \ # number of `IDC1` used during the FFT per TF
---nFourierCoeff 40       \ # number of fourier coefficients per TF which will be stored in the CCDB
---inputLanes ${lanes}    \ # number of lanes which were defined in `o2-tpc-idc-distribute`
---nthreads 8             \ # number of threads used for the FFT
+o2-tpc-idc-scaler       \
+--inputLanes ${lanes}   \ # number of lanes which were defined in `o2-tpc-idc-distribute`
+--tpcScalerLengthS 300  \ # length of the TPC scalers in seconds
 ```
 
 ### Summary
@@ -126,7 +120,6 @@ o2-raw-tf-reader-workflow         \
 --crus ${crus}                    \
 | o2-tpc-idc-flp                  \
 --crus ${crus}                    \
---disableIDC0CCDB true            \
 --lanes 1                         \
 | o2-dpl-output-proxy --channel-config "name=downstream,method=connect,address=tcp://localhost:30453,type=push,transport=zeromq" --dataspec ${loc} -b
 ```
@@ -137,7 +130,7 @@ o2-raw-tf-reader-workflow         \
 # define global parameters for the work flow
 crus="0-359" # expect data from all CRUs from FLPs
 lanes=2      # number of parallel devices for the factorization (min. 2 devices should be used)
-nTFs=1000    # number of TFs which will be used for the factorization and the Fourier transform
+nTFs=1000    # number of TFs which will be used for the factorization
 
 # input adresses for `IDC`s
 loc="A:TPC/IDCGROUPA;A:TPC/IDCGROUPC"
@@ -164,19 +157,16 @@ o2-dpl-raw-proxy ${ARGS_ALL}        \
 --nTFsMessage 250                   \
 --enablePadStatusMap true           \
 --enable-CCDB-output true           \
---sendOutputFFT true                \
+--sendOutputScaler true             \
 --configKeyValues 'TPCIDCGroupParam.groupPadsSectorEdges=32211' \
-| o2-tpc-idc-ft-aggregator ${ARGS_ALL} \
---rangeIDC 200                         \
---nFourierCoeff 40                     \
---timeframes ${nTFs}                   \
---nthreads 8                           \
+| o2-tpc-idc-scaler ${ARGS_ALL}     \
+--inputLanes ${lanes}               \
 | o2-calibration-ccdb-populator-workflow --ccdb-path ccdb-test.cern.ch:8080 \
 -b
 ```
 
 # IDC Workflow using simulated digits
-One can also use simulated raw digits as input or use the `o2-tpc-idc-test-ft` workflow to generate random `IDC`s or load `IDC`s from an input file (and perform some randomization on it).
+One can also use simulated raw digits as input or use the `o2-tpc-idc-test-generator` workflow to generate random `IDC`s or load `IDC`s from an input file (and perform some randomization on it).
 
 ### Simulate the input
 Run a `o2-sim` simulation, create the digits and the raw digits (e.g.):
@@ -192,7 +182,7 @@ o2-sim-digitizer-workflow -b -q —onlyDet TPC --disable-mc --TPCuseCCDB --shm-s
 o2-tpc-digits-to-rawzs -i tpcdigits.root -o raw/TPC
 ```
 
-Start the following workflows to perform the factorization of the `IDC`s, the grouping of the `IDCDelta`, FFT on aggregator and EPN and writing the output to the CCDB and to local files:
+Start the following workflows to perform the factorization of the `IDC`s, the grouping of the `IDCDelta`, the creation of the TPC scalers and writing the output to the CCDB and to local files:
 
 ```bash
 shm="50000000000"
@@ -203,9 +193,7 @@ o2-raw-file-reader-workflow --detect-tf0 --shm-segment-size ${shm} --input-conf 
 | o2-tpc-reco-workflow --input-type zsraw --output-type digits,disable-writer \
 | o2-tpc-idc-integrate              \
 | o2-tpc-idc-flp                    \
---disableIDC0CCDB true              \
 --lanes 1                           \
---enable-synchronous-processing true \
 | o2-tpc-idc-distribute             \
 --timeframes ${nTFs}                \
 --condition-tf-per-query -1         \
@@ -217,36 +205,27 @@ o2-raw-file-reader-workflow --detect-tf0 --shm-segment-size ${shm} --input-conf 
 --dump-IDCs true                    \
 --dump-IDCDelta                     \
 --enable-CCDB-output true           \
---sendOutputFFT true                \
-| o2-tpc-idc-ft-aggregator          \
---rangeIDC 200                      \
---nFourierCoeff 40                  \
---dump-coefficients-agg true        \
-| o2-tpc-idc-ft-epn                 \
---rangeIDC 200                      \
---nFourierCoeff 40                  \
---dump-coefficients-epn true        \
+--sendOutputScaler true             \
+| o2-tpc-idc-scaler                 \
 -b
 ```
 
 # IDC generator Workflow
 
-One can also generate `IDC`s as input for the `o2-tpc-idc-flp` workflow using the `o2-tpc-idc-test-ft` workflow.
+One can also generate `IDC`s as input for the `o2-tpc-idc-flp` workflow using the `o2-tpc-idc-test-generator` workflow.
 The `IDC`s can be generated randomly from a gaussian distribution or one can load `IDC`s from a `IDCGroup.root` file (`--load-from-file true`) created from a simulation etc. which were written to file with the `o2-tpc-idc-flp` workflow (`o2-tpc-idc-flp --dump-idcs-flp true`).
+The number of orbits per TF can be set with `--configKeyValues "HBFUtils.nHBFPerTF=32"` (default 128). For 32 orbits per TF the number of TFs and the number of buffered TFs have to be four times larger to get the same length of the aggregation interval.
 
 ``` bash
 nTFs=1000 # number of TFs to generate
 
-o2-tpc-idc-test-ft                  \
+o2-tpc-idc-test-generator           \
 --dropTFsRandom 20                  \ # randomly drop every n-Th TF
 --delay true                        \
 --load-from-file true               \
---only-idc-gen true                 \
 --timeframes ${nTFs}                \
 | o2-tpc-idc-flp                    \
---disableIDC0CCDB true              \
 --lanes 1                           \
---enable-synchronous-processing true \
 --severity warning                  \
 | o2-tpc-idc-distribute             \
 --timeframes ${nTFs}                \
@@ -258,25 +237,8 @@ o2-tpc-idc-test-ft                  \
 --nthreads-grouping 1               \
 --configKeyValues 'TPCIDCGroupParam.groupPadsSectorEdges=32211' \
 --enable-CCDB-output true           \
---sendOutputFFT true                \
+--sendOutputScaler true             \
 --nTFsMessage 250                   \
-| o2-tpc-idc-ft-aggregator          \
---rangeIDC 200                      \
---nFourierCoeff 40                  \
-| o2-tpc-idc-ft-epn                 \
---rangeIDC 200                      \
---nFourierCoeff 40                  \
---severity warning                  \
+| o2-tpc-idc-scaler                 \
 -b
-```
-## Unit test for FFT
-
-To test and compare the fourier coefficients which are calculated on the aggregator for a given integration interval and on the EPNs per TF the `o2-tpc-idc-test-ft` can be used. In a first iteration the `IDC0` are calculated and dumped to a file. In a next iteration the dumped `IDC0` are used in the `o2-tpc-idc-flp` workflow for normalization of the `IDC`s and calculation of `IDC1`. The `IDC1` are then used in the `o2-tpc-idc-ft-epn` workflow to perform the FFT.
-The `IDC`s from the `o2-tpc-idc-flp` workflow are send to the `o2-tpc-idc-factorize` where the factorization and calculation of `IDC1` will be performed and send to `o2-tpc-idc-ft-aggregator` which performs the FFT.
-The fourier coefficients from the `o2-tpc-idc-ft-epn` are at the end compared with the fourier coefficients from the `o2-tpc-idc-ft-aggregator` workflow.
-
-```bash
-crus="0-179" # use CRUs from only one TPC side
-o2-tpc-idc-test-ft --timeframes 200 --delay true --iter 0 --crus $crus --dump-IDC0
-o2-tpc-idc-test-ft --timeframes 200 --delay true --iter 1 --crus $crus
 ```

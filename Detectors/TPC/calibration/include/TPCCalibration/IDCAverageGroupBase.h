@@ -117,8 +117,6 @@ class IDCAverageGroupBase<IDCAverageGroupCRU>
  protected:
   IDCGroup mIDCsGrouped{};                   ///< grouped and averaged IDC values
   std::vector<RobustAverage> mRobustAverage; ///<! object for averaging (each thread will get his one object)
-  std::vector<float> mWeightsPad{};          ///< storage of the weights in pad direction used if mOverlapPads>0
-  std::vector<float> mWeightsRow{};          ///< storage of the weights in row direction used if mOverlapRows>0
   std::vector<float> mIDCsUngrouped{};       ///< integrated ungrouped IDC values per pad
   const Sector mSector{};                    ///< sector of averaged and grouped IDCs (used for debugging)
 };
@@ -135,7 +133,7 @@ class IDCAverageGroupBase<IDCAverageGroupTPC>
   /// \param groupLastPadsThreshold minimum number of pads in pad direction for the last group in pad direction
   /// \param nThreads number of CPU threads used
   IDCAverageGroupBase(const std::array<unsigned char, Mapper::NREGIONS>& groupPads, const std::array<unsigned char, Mapper::NREGIONS>& groupRows, const std::array<unsigned char, Mapper::NREGIONS>& groupLastRowsThreshold, const std::array<unsigned char, Mapper::NREGIONS>& groupLastPadsThreshold, const unsigned int groupNotnPadsSectorEdges, const int nThreads)
-    : mIDCGroupHelperSector(groupPads, groupRows, groupLastRowsThreshold, groupLastPadsThreshold, groupNotnPadsSectorEdges), mRobustAverage(nThreads){};
+    : mIDCGroupHelperSector(groupPads, groupRows, groupLastRowsThreshold, groupLastPadsThreshold, groupNotnPadsSectorEdges), mRobustAverage(nThreads) {};
 
   /// \return returns number of integration intervalls stored in this object
   unsigned int getNIntegrationIntervals() const { return mIDCsUngrouped.getIDCDelta().size() / Mapper::getNumberOfPadsPerSide(); }
@@ -148,6 +146,9 @@ class IDCAverageGroupBase<IDCAverageGroupTPC>
 
   /// \return returns ungrouped IDCDelta object
   const auto& getIDCUngroupData() const& { return mIDCsUngrouped; }
+
+  /// \return returns ungrouped IDCDelta object using move semantics (e.g. to reuse the memory for the next IDCDelta which will be grouped)
+  auto getIDCUngroupData() && { return std::move(mIDCsUngrouped); }
 
   /// \return returns helper object containing the grouping parameters and accessing of data indices
   auto& getIDCGroupHelperSector() const { return mIDCGroupHelperSector; }
@@ -215,13 +216,11 @@ class IDCAverageGroupBase<IDCAverageGroupTPC>
   void resetGroupedIDCs();
 
  protected:
-  IDCDelta<float> mIDCsGrouped{};                                 ///< grouped and averaged IDC values
-  IDCGroupHelperSector mIDCGroupHelperSector;                     ///< helper object containing the grouping parameter and methods for accessing data indices
-  std::vector<RobustAverage> mRobustAverage;                      ///<! object for averaging (each thread will get his one object)
-  std::array<std::vector<float>, Mapper::NREGIONS> mWeightsPad{}; ///< storage of the weights in pad direction used if mOverlapPads>0
-  std::array<std::vector<float>, Mapper::NREGIONS> mWeightsRow{}; ///< storage of the weights in row direction used if mOverlapRows>0
-  IDCDelta<float> mIDCsUngrouped{};                               ///< integrated ungrouped IDC values per pad
-  Side mSide{};                                                   ///< side of the ungrouped Delta IDCs
+  IDCDelta<float> mIDCsGrouped{};             ///< grouped and averaged IDC values
+  IDCGroupHelperSector mIDCGroupHelperSector; ///< helper object containing the grouping parameter and methods for accessing data indices
+  std::vector<RobustAverage> mRobustAverage;  ///<! object for averaging (each thread will get his one object)
+  IDCDelta<float> mIDCsUngrouped{};           ///< integrated ungrouped IDC values per pad
+  Side mSide{};                               ///< side of the ungrouped Delta IDCs
 
   /// set correct size for grouped IDCs
   void resizeGroupedIDCs();

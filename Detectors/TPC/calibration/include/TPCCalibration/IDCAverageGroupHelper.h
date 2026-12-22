@@ -47,7 +47,7 @@ class IDCAverageGroupHelper<IDCAverageGroupCRU>
 {
  public:
   /// constructor
-  IDCAverageGroupHelper(IDCGroup& idcsGrouped, const std::vector<float>& weightsPad, const std::vector<float>& weightsRow, const std::vector<float>& idcsUngrouped, std::vector<RobustAverage>& robustAverage, const unsigned int cru) : mIDCsGrouped{idcsGrouped}, mWeightsPad{weightsPad}, mWeightsRow{weightsRow}, mIDCsUngrouped{idcsUngrouped}, mRobustAverage{robustAverage}, mCRU{cru} {};
+  IDCAverageGroupHelper(IDCGroup& idcsGrouped, const std::vector<float>& idcsUngrouped, std::vector<RobustAverage>& robustAverage, const unsigned int cru) : mIDCsGrouped{idcsGrouped}, mIDCsUngrouped{idcsUngrouped}, mRobustAverage{robustAverage}, mCRU{cru} {};
 
   /// \return returns processed region
   unsigned int getRegion() const { return mIDCsGrouped.getRegion(); }
@@ -78,19 +78,6 @@ class IDCAverageGroupHelper<IDCAverageGroupCRU>
   /// \param ulrow ungrouped local row
   unsigned int getLastPad(const unsigned int ulrow) const { return mIDCsGrouped.getLastPad(ulrow); }
 
-  /// \return returns weighting in pad direction for nth outer pad
-  /// \param relPosPad distance in pads to the group of IDCs
-  float getWeightPad(const unsigned int relPosPad) const { return mWeightsPad[relPosPad]; }
-
-  /// \return returns weighting in row direction for nth outer pad
-  /// \param relPosRow distance in pads to the group of IDCs
-  float getWeightRow(const unsigned int relPosRow) const { return mWeightsRow[relPosRow]; }
-
-  /// \return returns weighting in pad or row direction
-  /// \param relPosRow distance in pads to the group of IDCs in row direction
-  /// \param relPosPad distance in pads to the group of IDCs in pad direction
-  float getWeight(const unsigned int relPosRow, const unsigned int relPosPad) const { return (relPosRow > relPosPad) ? getWeightRow(relPosRow) : getWeightPad(relPosPad); }
-
   /// \return returns ungrouped IDC value
   /// \param padInRegion local pad number in processed region
   float getUngroupedIDCVal(const unsigned int padInRegion) const { return mIDCsUngrouped[mOffsetUngrouped + padInRegion]; }
@@ -102,20 +89,15 @@ class IDCAverageGroupHelper<IDCAverageGroupCRU>
 
   /// add a value to the averaging object
   /// \param padInRegion pad index in the processed region to the value which will be added
-  /// \param weight weight of the value
-  void addValue(const unsigned int padInRegion, const float weight);
-
-  /// add a value to the averaging object
-  /// \param padInRegion pad index in the processed region to the value which will be added
   void addValue(const unsigned int padInRegion);
 
   /// calculating and setting the grouped IDC value
   /// \param rowGrouped grouped row index
   /// \param padGrouped grouped pad index
-  void setGroupedIDC(const unsigned int rowGrouped, const unsigned int padGrouped, const bool withweights) { mIDCsGrouped(rowGrouped, padGrouped, mIntegrationInterval) = getGroupedIDC(withweights); }
+  void setGroupedIDC(const unsigned int rowGrouped, const unsigned int padGrouped) { mIDCsGrouped(rowGrouped, padGrouped, mIntegrationInterval) = getGroupedIDC(); }
 
   /// \return returns grouped and averaged IDC value
-  float getGroupedIDC(const bool withweights) const;
+  float getGroupedIDC() const;
 
   /// setting the members for correct data access
   /// \param threadNum thread index
@@ -132,7 +114,7 @@ class IDCAverageGroupHelper<IDCAverageGroupCRU>
   /// \param ulrow ungrouped local row
   /// \param upad ungrouped pad
   /// \param val value which will be stored
-  void setSectorEdgeIDC(const unsigned int ulrow, const unsigned int upad) { mIDCsGrouped.setValUngrouped(ulrow, upad, mIntegrationInterval, getGroupedIDC(false)); }
+  void setSectorEdgeIDC(const unsigned int ulrow, const unsigned int upad) { mIDCsGrouped.setValUngrouped(ulrow, upad, mIntegrationInterval, getGroupedIDC()); }
 
   /// \return returns which type of grouping is performed for the sector edge pads
   EdgePadGroupingMethod getEdgePadGroupingType() const { return mIDCsGrouped.getEdgePadGroupingType(); }
@@ -146,8 +128,6 @@ class IDCAverageGroupHelper<IDCAverageGroupCRU>
 
  private:
   IDCGroup& mIDCsGrouped;                     ///< grouped and averaged IDC values
-  const std::vector<float>& mWeightsPad{};    ///< storage of the weights in pad direction used if mOverlapPads>0
-  const std::vector<float>& mWeightsRow{};    ///< storage of the weights in row direction used if mOverlapRows>0
   const std::vector<float>& mIDCsUngrouped{}; ///< integrated ungrouped IDC values per pad
   std::vector<RobustAverage>& mRobustAverage; ///<! object for averaging (each thread will get his one object)
   const unsigned int mCRU{};                  ///< cru of the processed region
@@ -160,7 +140,7 @@ template <>
 class IDCAverageGroupHelper<IDCAverageGroupTPC>
 {
  public:
-  IDCAverageGroupHelper(IDCDelta<float>& idcsGrouped, const std::array<std::vector<float>, Mapper::NREGIONS>& weightsPad, const std::array<std::vector<float>, Mapper::NREGIONS>& weightsRow, const IDCDelta<float>& idcsUngrouped, std::vector<RobustAverage>& robustAverage, const IDCGroupHelperSector& idcGroupHelperSector) : mIDCsGrouped{idcsGrouped}, mWeightsPad{weightsPad}, mWeightsRow{weightsRow}, mIDCsUngrouped{idcsUngrouped}, mRobustAverage{robustAverage}, mIDCGroupHelperSector{idcGroupHelperSector} {};
+  IDCAverageGroupHelper(IDCDelta<float>& idcsGrouped, const IDCDelta<float>& idcsUngrouped, std::vector<RobustAverage>& robustAverage, const IDCGroupHelperSector& idcGroupHelperSector) : mIDCsGrouped{idcsGrouped}, mIDCsUngrouped{idcsUngrouped}, mRobustAverage{robustAverage}, mIDCGroupHelperSector{idcGroupHelperSector} {};
 
   /// \return returns processed region
   unsigned int getRegion() const { return mCRU.region(); }
@@ -197,19 +177,6 @@ class IDCAverageGroupHelper<IDCAverageGroupTPC>
   /// \param ulrow ungrouped local row
   unsigned int getLastPad(const unsigned int ulrow) const { return mIDCGroupHelperSector.getLastPad(getRegion(), ulrow); }
 
-  /// \return returns weighting in pad direction for nth outer pad
-  /// \param relPosPad distance in pads to the group of IDCs
-  float getWeightPad(const unsigned int relPosPad) const { return mWeightsPad[getRegion()][relPosPad]; }
-
-  /// \return returns weighting in row direction for nth outer pad
-  /// \param relPosRow distance in pads to the group of IDCs
-  float getWeightRow(const unsigned int relPosRow) const { return mWeightsRow[getRegion()][relPosRow]; }
-
-  /// \return returns weighting in pad or row direction
-  /// \param relPosRow distance in pads to the group of IDCs in row direction
-  /// \param relPosPad distance in pads to the group of IDCs in pad direction
-  float getWeight(const unsigned int relPosRow, const unsigned int relPosPad) const { return (relPosRow > relPosPad) ? getWeightRow(relPosRow) : getWeightPad(relPosPad); }
-
   /// \return returns the stored DeltaIDC value for local ungrouped pad row and ungrouped pad
   /// \param urow row of the ungrouped IDCs
   /// \param upad pad number of the ungrouped IDCs
@@ -223,20 +190,15 @@ class IDCAverageGroupHelper<IDCAverageGroupTPC>
 
   /// add a value to the averaging object
   /// \param padInRegion pad index in the processed region to the value which will be added
-  /// \param weight weight of the value
-  void addValue(const unsigned int padInRegion, const float weight);
-
-  /// add a value to the averaging object
-  /// \param padInRegion pad index in the processed region to the value which will be added
   void addValue(const unsigned int padInRegion);
 
   /// calculating and setting the grouped IDC value
   /// \param rowGrouped grouped row index
   /// \param padGrouped grouped pad index
-  void setGroupedIDC(const unsigned int rowGrouped, const unsigned int padGrouped, const bool withweights) { setGroupedIDC(rowGrouped, padGrouped, getGroupedIDC(withweights)); }
+  void setGroupedIDC(const unsigned int rowGrouped, const unsigned int padGrouped) { setGroupedIDC(rowGrouped, padGrouped, getGroupedIDC()); }
 
   /// \return returns grouped and averaged IDC value
-  float getGroupedIDC(const bool withweights) const;
+  float getGroupedIDC() const;
 
   /// \param threadNum thread index
   void setThreadNum(const unsigned int threadNum) { mThreadNum = threadNum; }
@@ -266,17 +228,15 @@ class IDCAverageGroupHelper<IDCAverageGroupTPC>
   unsigned int getPadsInGroupSectorEdges(const unsigned indexGroup) const { return mIDCGroupHelperSector.getGroupingParameter().getPadsInGroupSectorEdges(indexGroup); }
 
  private:
-  IDCDelta<float>& mIDCsGrouped;                                         ///< grouped and averaged IDC values
-  const std::array<std::vector<float>, Mapper::NREGIONS>& mWeightsPad{}; ///< storage of the weights in pad direction used if mOverlapPads>0
-  const std::array<std::vector<float>, Mapper::NREGIONS>& mWeightsRow{}; ///< storage of the weights in row direction used if mOverlapRows>0
-  const IDCDelta<float>& mIDCsUngrouped;                                 ///< integrated ungrouped IDC values per pad
-  std::vector<RobustAverage>& mRobustAverage;                            ///<! object for averaging (each thread will get his one object)
-  const IDCGroupHelperSector& mIDCGroupHelperSector;                     ///< helper for acces the data
-  CRU mCRU{};                                                            ///< cru of the processed region
-  unsigned int mThreadNum{};                                             ///< thread number for robust averaging
-  unsigned int mIntegrationInterval{};                                   ///< current integration interval
-  unsigned int mOffsetUngrouped{};                                       ///< offset to calculate the index for the ungrouped IDCs
-  unsigned int mOffsetGrouped{};                                         ///< offset to calculate the index for the grouped IDCs
+  IDCDelta<float>& mIDCsGrouped;                     ///< grouped and averaged IDC values
+  const IDCDelta<float>& mIDCsUngrouped;             ///< integrated ungrouped IDC values per pad
+  std::vector<RobustAverage>& mRobustAverage;        ///<! object for averaging (each thread will get his one object)
+  const IDCGroupHelperSector& mIDCGroupHelperSector; ///< helper for acces the data
+  CRU mCRU{};                                        ///< cru of the processed region
+  unsigned int mThreadNum{};                         ///< thread number for robust averaging
+  unsigned int mIntegrationInterval{};               ///< current integration interval
+  unsigned int mOffsetUngrouped{};                   ///< offset to calculate the index for the ungrouped IDCs
+  unsigned int mOffsetGrouped{};                     ///< offset to calculate the index for the grouped IDCs
 
   /// calculating and setting the grouped IDC value
   /// \param glrow local row of the grouped IDCs
