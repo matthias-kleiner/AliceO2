@@ -32,6 +32,11 @@ class ConfigParamSpec;
 class InitContext;
 } // namespace framework
 
+namespace ctp
+{
+struct LumiInfo;
+} // namespace ctp
+
 namespace tpc
 {
 
@@ -45,6 +50,12 @@ class CorrectionMapsLoader : public o2::gpu::CorrectionMapsHelper
   bool accountCCDBInputs(const o2::framework::ConcreteDataMatcher& matcher, void* obj);
   void extractCCDBInputs(o2::framework::ProcessingContext& pc, float tpcScaler = -1.f);
   void init(o2::framework::InitContext& ic, bool idcsAvailable);
+
+  /// set the instantaneous values which are used to scale the maps. If there is no valid value, the mean map is used without scaling
+  /// \param tpcScaler TPC scaler (IDC) of this TF, negative: not valid. Used for the IDC scaling only
+  /// \param lumiInfo CTP lumi of this TF, nullptr: not available (dummy input or not requested)
+  void updateInstLumi(float tpcScaler, const o2::ctp::LumiInfo* lumiInfo);
+
   void checkMeanScaleConsistency(float meanLumi, float threshold) const;
 
   static void requestCCDBInputs(std::vector<o2::framework::InputSpec>& inputs, const o2::tpc::CorrectionMapsGloOpts& gloOpts);
@@ -56,9 +67,13 @@ class CorrectionMapsLoader : public o2::gpu::CorrectionMapsHelper
   static void addOption(std::vector<o2::framework::ConfigParamSpec>& options, o2::framework::ConfigParamSpec&& osp);
   static void addInput(std::vector<o2::framework::InputSpec>& inputs, o2::framework::InputSpec&& isp);
 
+  /// use the mean map as it is: instantaneous value = mean value of the map
+  void disableScalingForTF() { setInstLumi(getMeanLumi()); }
+
   float mInstLumiCTPFactor = 1.0;                   // multiplicative factor for inst. lumi
   int mLumiCTPSource = 0;                           // 0: main, 1: alternative CTP lumi source
   bool mIDC2CTPFallbackActive = false;              // flag indicating that fallback from IDC to CTP scaling is active
+  bool mLumiCTPValid = false;                       // flag indicating that a CTP lumi (measured or override value) was received
   o2::tpc::SectorEdgeFluctuations mSecEdgeFlucInfo; // definition of sector edge fluctuation distortion map scaling
   bool mApplySecEdgeFlucCorr = true;                // flag indicating if sector edge fluctuation correction is enabled
 };

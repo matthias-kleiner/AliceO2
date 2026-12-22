@@ -163,6 +163,14 @@ float TPCScaler::getMeanScaler(double timestamp, o2::tpc::Side side) const
   return 0;
 }
 
+float TPCScaler::getMeanScaler(double timestamp) const
+{
+  const float scalerA = getMeanScaler(timestamp, o2::tpc::Side::A);
+  const float scalerC = getMeanScaler(timestamp, o2::tpc::Side::C);
+  // negative: no data for this side. The average with the other side would look like a valid but too small value
+  return (scalerA < 0 || scalerC < 0) ? -1 : (scalerA + scalerC) / 2;
+}
+
 bool TPCScalerWeights::isInRange(float deltaTime) const
 {
   const int idx = (deltaTime - mFirstTimeStampMS) / mSamplingTimeMS;

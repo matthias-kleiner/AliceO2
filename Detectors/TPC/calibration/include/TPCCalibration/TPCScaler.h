@@ -127,6 +127,10 @@ class TPCScaler
   /// \param timestamp timestamp for which the last values are used to calculate the mean
   float getMeanScaler(double timestamp, o2::tpc::Side side) const;
 
+  /// \return returns the average of the mean scaler values of both sides, or -1 if there is no valid value for one of the sides
+  /// \param timestamp timestamp for which the last values are used to calculate the mean
+  float getMeanScaler(double timestamp) const;
+
   /// \return returns duration in ms for which the scalers are defined
   float getDurationMS(o2::tpc::Side side) const { return mIntegrationTimeMS * getNValues(side); }
 

@@ -43,16 +43,37 @@ void CorrectionMapsLoader::extractCCDBInputs(ProcessingContext& pc, float tpcSca
     pc.inputs().get<TTree*>("tpcSecFlucInfo");
   }
 
-  const int maxDumRep = 5;
-  int dumRep = 0;
-  o2::ctp::LumiInfo lumiObj;
-  static o2::ctp::LumiInfo lumiPrev;
+  o2::ctp::LumiInfo lumiInfo;
+  bool lumiReceived = false;
+  if (getLumiCTPAvailable() && mInstCTPLumiOverride <= 0. && pc.inputs().get<gsl::span<char>>("CTPLumi").size() == sizeof(o2::ctp::LumiInfo)) {
+    lumiInfo = pc.inputs().get<o2::ctp::LumiInfo>("CTPLumi");
+    lumiReceived = true;
+  }
+  updateInstLumi(tpcScaler, lumiReceived ? &lumiInfo : nullptr);
+
+  reportScaling();
+}
+
+//________________________________________________________
+void CorrectionMapsLoader::updateInstLumi(float tpcScaler, const o2::ctp::LumiInfo* lumiInfo)
+{
+  // CTP lumi: updated first, since it is needed to decide if the fallback from IDC to CTP scaling is possible
+  if (mInstCTPLumiOverride > 0.) {
+    mLumiCTPValid = true; // the value was set when the parameters were received
+  } else if (getLumiCTPAvailable()) {
+    // an object without counted HBFs is no measurement (e.g. no CTP data received yet): as for a dummy input, keep the lumi of the previous TF
+    const bool isMeasured = lumiInfo && ((mLumiCTPSource == 0 ? lumiInfo->nHBFCounted : lumiInfo->nHBFCountedFV0) > 0);
+    if (isMeasured) {
+      setInstLumiCTP(mInstLumiCTPFactor * (mLumiCTPSource == 0 ? lumiInfo->getLumi() : lumiInfo->getLumiAlt()));
+      mLumiCTPValid = true;
+    }
+  }
 
   if (getLumiScaleType() == LumiScaleType::TPCScaler || mIDC2CTPFallbackActive) {
     // check if tpcScaler is valid and CTP fallback is allowed
-    if (tpcScaler == -1.f) {
-      const bool canUseCTPScaling = mCorrMap && mCorrMapRef && mCorrMap->isIDCSet() && mCorrMapRef->isIDCSet() && mCorrMap->isLumiSet() && mCorrMapRef->isLumiSet();
-      if (canUseCTPScaling) {
+    if (tpcScaler < 0.f) {
+      const bool hasMeanValues = mCorrMap && mCorrMapRef && mCorrMap->isIDCSet() && mCorrMapRef->isIDCSet() && mCorrMap->isLumiSet() && mCorrMapRef->isLumiSet();
+      if (hasMeanValues && mLumiCTPValid) {
         LOGP(info, "Invalid TPC scaler value {} received for IDC-based scaling! Using CTP fallback", tpcScaler);
         mIDC2CTPFallbackActive = true;
         setMeanLumi(mCorrMap->getLumi(), false);
@@ -60,9 +81,9 @@ void CorrectionMapsLoader::extractCCDBInputs(ProcessingContext& pc, float tpcSca
         setLumiScaleType(LumiScaleType::CTPLumi);
       } else if (mCorrMap) {
         // CTP scaling is not possible, dont do any scaling to avoid applying wrong corrections
-        const float storedIDC = mCorrMap->getIDC();
-        LOGP(warning, "Invalid TPC scaler value {} received for IDC-based scaling! CTP fallback not possible, using stored IDC of {} from the map to avoid applying wrong corrections", tpcScaler, storedIDC);
-        setInstLumi(storedIDC);
+        LOGP(warning, "Invalid TPC scaler value {} received for IDC-based scaling! CTP fallback not possible, using the mean map without scaling to avoid applying wrong corrections", tpcScaler);
+        disableScalingForTF();
+        return;
       }
     } else {
       if (mIDC2CTPFallbackActive) {
@@ -78,22 +99,18 @@ void CorrectionMapsLoader::extractCCDBInputs(ProcessingContext& pc, float tpcSca
     }
   }
 
-  if (getLumiCTPAvailable() && mInstCTPLumiOverride <= 0.) {
-    if (pc.inputs().get<gsl::span<char>>("CTPLumi").size() == sizeof(o2::ctp::LumiInfo)) {
-      lumiPrev = lumiObj = pc.inputs().get<o2::ctp::LumiInfo>("CTPLumi");
-    } else {
-      if (dumRep < maxDumRep && lumiPrev.nHBFCounted == 0 && lumiPrev.nHBFCountedFV0 == 0) {
-        LOGP(alarm, "Previous TF lumi used to substitute dummy input is empty, warning {} of {}", ++dumRep, maxDumRep);
-      }
-      lumiObj = lumiPrev;
-    }
-    setInstLumiCTP(mInstLumiCTPFactor * (mLumiCTPSource == 0 ? lumiObj.getLumi() : lumiObj.getLumiAlt()));
-    if (getLumiScaleType() == LumiScaleType::CTPLumi) {
+  if (getLumiScaleType() == LumiScaleType::CTPLumi) {
+    if (mLumiCTPValid) {
       setInstLumi(getInstLumiCTP());
+    } else {
+      constexpr int MaxWarnings = 5;
+      static int nWarnings = 0;
+      if (nWarnings < MaxWarnings) {
+        LOGP(alarm, "No valid CTP lumi received yet for the scaling of the correction maps, using the mean map without scaling, warning {} of {}", ++nWarnings, MaxWarnings);
+      }
+      disableScalingForTF();
     }
   }
-
-  reportScaling();
 }
 
 //________________________________________________________
@@ -173,7 +190,7 @@ bool CorrectionMapsLoader::accountCCDBInputs(const ConcreteDataMatcher& matcher,
     if (mCheckCTPIDCConsistency) {
       checkMeanScaleConsistency(mapMeanRate, mCorrMap->getCTP2IDCFallBackThreshold());
     }
-    if (getMeanLumiOverride() == 0 && mapMeanRate > 0.) {
+    if (getMeanLumiOverride() == 0 && mapMeanRate >= 0.) { // also for 0, otherwise the mean of the previous map would be kept
       setMeanLumi(mapMeanRate, false);
     }
     LOGP(debug, "MeanLumiOverride={} MeanLumiMap={} -> meanLumi = {}", getMeanLumiOverride(), mapMeanRate, getMeanLumi());

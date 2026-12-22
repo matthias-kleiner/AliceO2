@@ -156,11 +156,10 @@ class TPCScalerSpec : public Task
         LOGP(alarm, "Run number {} of processed data and run number {} of loaded TPC scaler doesnt match!", pc.services().get<o2::framework::TimingInfo>().runNumber, mTPCScaler.getRun());
         runWarningIDC = currRun;
       }
-      float scalerA = mTPCScaler.getMeanScaler(timestamp, o2::tpc::Side::A);
-      float scalerC = mTPCScaler.getMeanScaler(timestamp, o2::tpc::Side::C);
-      float meanScaler = (scalerA + scalerC) / 2;
-      tpcScaler = meanScaler;
+      tpcScaler = mTPCScaler.getMeanScaler(timestamp);
       if (mStreamer) {
+        const float scalerA = mTPCScaler.getMeanScaler(timestamp, o2::tpc::Side::A);
+        const float scalerC = mTPCScaler.getMeanScaler(timestamp, o2::tpc::Side::C);
         (*mStreamer) << "treeIDC"
                      << "scalerA=" << scalerA
                      << "scalerC=" << scalerC
