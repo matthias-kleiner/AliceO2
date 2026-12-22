@@ -145,6 +145,7 @@ class SVertexer
     bool hasTPC = false;
     int8_t nITSclu = -1;
     bool compatibleProton = false; // dE/dx compatibility with proton hypothesis (FIXME: use better, uint8_t compat mask?)
+    bool farOnly = false;          // TPC-only track failing the photon track cuts, to be used in the far V0 mode only
     bool hasITS() const
     {
       return nITSclu > 0;
@@ -194,9 +195,47 @@ class SVertexer
   void setSources(GIndex::mask_t src) { mSrc = src; }
 
  private:
+  // How a pair is tried in checkV0: standard selection or, for the pairs it did not store, one of the K0s / Lambda only modes
+  enum V0Mode : int {
+    Standard,
+    Far,   // both legs without ITS, see SVertexerParams::farV0Mode
+    Mixed, // one leg without ITS, see SVertexerParams::mixedV0Mode
+    NV0Modes
+  };
+  struct V0ModeCuts { // selections of the Far and Mixed modes, for the seed and for the fitted V0
+    float seedMinR2 = 0.f;
+    float seedMaxR = 0.f;
+    float seedRMargin = 0.f; // wrt innermost point of the legs
+    float seedMaxDZ = 0.f;
+    float seedMaxDXY = 0.f;
+    float fitMaxR = 0.f;
+    float fitMaxDZIni = 0.f;
+    float fitMaxDXYIni = 0.f;
+    float fitMaxChi2 = 0.f;
+    float minR2 = 0.f;
+    float minPt2 = 0.f;
+    float maxDCAXY = 0.f;
+    float causalityRTolerance = 0.f;
+    float minCosPA = 0.f;
+  };
+  struct SeedHelix {                    // precalculated parameters of the pool track for the seed cuts of the Far and Mixed modes
+    float xC = 0.f, yC = 0.f, rC = 0.f; // circle in the lab frame
+    float sense = 0.f;                  // rotation: 1 counter-clockwise, -1 clockwise
+    float x = 0.f, y = 0.f, z = 0.f;    // reference point
+    float pt = 0.f, tgl = 0.f;
+  };
+  struct alignas(64) V0ModeStat { // per thread, aligned to avoid false sharing
+    std::array<size_t, NV0Modes> tried{}, fitted{}, stored{};
+  };
+
   template <class TVI, class TCI, class T3I, class TR>
   void extractPVReferences(const TVI& v0s, TR& vtx2V0Refs, const TCI& cascades, TR& vtx2CascRefs, const T3I& vtxs3, TR& vtx2body3Refs);
-  bool checkV0(const TrackCand& seed0, const TrackCand& seed1, int iP, int iN, int ithread);
+  bool checkV0(const TrackCand& seed0, const TrackCand& seed1, int iP, int iN, int ithread, V0Mode mode = Standard);
+  V0Mode getRetryMode(const TrackCand& seedP, const TrackCand& seedN) const;
+  bool checkV0Seed(const TrackCand& seedP, const TrackCand& seedN, int iP, int iN, V0Mode mode) const;
+  void setupV0Modes();
+  void prepareSeedHelices();
+  void reportV0Modes() const;
   int checkCascades(const V0Index& v0Idx, const V0& v0, float rv0, std::array<float, 3> pV0, float p2V0, int avoidTrackID, int posneg, VBracket v0vlist, int ithread);
   int check3bodyDecays(const V0Index& v0Idx, const V0& v0, float rv0, std::array<float, 3> pV0, float p2V0, int avoidTrackID, int posneg, VBracket v0vlist, int ithread);
   void setupThreads();
@@ -268,13 +307,16 @@ class SVertexer
   std::vector<std::vector<V0Index>> mV0sIdxTmp;
   std::vector<std::vector<CascadeIndex>> mCascadesIdxTmp;
   std::vector<std::vector<Decay3BodyIndex>> m3bodyIdxTmp;
-  std::array<std::vector<TrackCand>, 2> mTracksPool{}; // pools of positive and negative seeds sorted in min VtxID
-  std::array<std::vector<int>, 2> mVtxFirstTrack{};    // 1st pos. and neg. track of the pools for each vertex
+  std::array<std::vector<TrackCand>, 2> mTracksPool{};                    // pools of positive and negative seeds sorted in min VtxID
+  std::array<std::vector<int>, 2> mVtxFirstTrack{};                       // 1st pos. and neg. track of the pools for each vertex
+  std::array<std::vector<SeedHelix>, 2> mSeedHelices{};                   // helices of the pool tracks (filled only for the Far and Mixed V0 modes)
+  std::array<V0ModeCuts, NV0Modes> mV0ModeCuts{};                         // not used for the Standard mode
+  std::vector<V0ModeStat> mV0ModeStat{};                                  // per-thread counters of the Far and Mixed V0 modes
   std::array<std::vector<o2::MCCompLabel>, 2> mPoolMCLabels{};            // MC labels of the pool tracks (filled only if _FILL_SV_POOL_REJECTIONS_ is defined, in MC mode)
   gsl::span<const o2::MCEventLabel> mPVMCLabels;                          // MC labels of primary vertices (same conditions)
   std::vector<std::unordered_map<uint64_t, uint32_t>> mV0RejectionsTmp{}; // per-thread V0 pair rejections
   std::unordered_map<uint64_t, uint32_t> mV0Rejections{};                 // key: V0RejRecord::getV0RejectionKey(gidP, gidN); value: bit pattern (0x1<<V0Rejection)
-  std::unordered_map<uint64_t, uint16_t> mPoolRejections{}; // key: (vertexID << 32) | GIndex.getRaw(); value: bit pattern (0x1<<PoolRejection) of reasons for not entering the pools (filled only if _FILL_SV_POOL_REJECTIONS_ is defined)
+  std::unordered_map<uint64_t, uint16_t> mPoolRejections{};               // key: (vertexID << 32) | GIndex.getRaw(); value: bit pattern (0x1<<PoolRejection) of reasons for not entering the pools (filled only if _FILL_SV_POOL_REJECTIONS_ is defined)
 
   o2::dataformats::VertexBase mMeanVertex{{0., 0., 0.}, {0.1 * 0.1, 0., 0.1 * 0.1, 0., 0., 6. * 6.}};
   const SVertexerParams* mSVParams = nullptr;

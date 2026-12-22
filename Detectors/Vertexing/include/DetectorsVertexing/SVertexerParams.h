@@ -111,6 +111,40 @@ struct SVertexerParams : public o2::conf::ConfigurableParamHelper<SVertexerParam
   float mTPCTrackMaxDXYIni = 8.;             ///< don't consider as a seed (circles intersection) if XY distance exceeds this, for photon TPC-only track only
   float mTPCTrackMaxDCAXY2ToMeanVertex = 2.; ///< max DCA^2 of V0 from beam line (mean vertex) for prompt V0 candidates, for photon TPC-only track only
 
+  // Optional second try (K0s / Lambda / anti-Lambda hypotheses only) of the pairs which the standard selection did not store. With
+  // mTPCTrackPhotonTune the latter tries a pair with a TPC-only leg as a photon only. Seed cuts on the crossing of the two helices
+  // (radius, z, pointing, mass) limit the number of fits; pairs compatible with a photon are not taken; no cascade or 3-body search.
+  // Off by default: no change of the output.
+  //
+  // Far mode: decays beyond the ITS, both legs without ITS (TPC-only, TPC-TRD, TPC-TOF, ...)
+  bool farV0Mode = false;                ///< enable the far mode
+  bool farV0BothTPCOnly = false;         ///< try also the pairs of two TPC-only legs (CPU: quadratic in the number of TPC-only clones)
+  bool farV0KeepTPCTracks = false;       ///< keep for the far mode the TPC-only tracks failing the photon track cuts (CPU: more pairs)
+  float farV0MinR = 40.f;                ///< min V0 radius
+  float farV0MaxRIni = 250.f;            ///< max seed radius (instead of maxRIni)
+  float farV0CausalityRTolerance = 3.f;  ///< V0 radius cannot exceed the innermost point of its legs by more than this value
+  float farV0MaxDCAXYToMeanVertex = 2.f; ///< max DCA of V0 from beam line (mean vertex)
+  float farV0MinCosPA = 0.999f;          ///< min cos of PA to PV
+  float farV0SeedMaxDZ = 5.f;            ///< seed: max Z difference of the legs at the crossing
+  float farV0SeedMaxDXY = 2.f;           ///< seed: max gap between the circles if they do not cross
+  float farV0SeedRSlack = 10.f;          ///< seed: margin added to the radius cuts
+  // Mixed mode: one leg without ITS (e.g. ITS-TPC match missed), the other with ITS. The causality cut maxV0ToProngsRDiff is not applied
+  // to the leg without ITS. Tuned on LHC26h3 Pb-Pb MC
+  bool mixedV0Mode = false;                ///< enable the mixed mode
+  float mixedV0MinR = 1.2f;                ///< min V0 radius
+  float mixedV0MinPt = 0.3f;               ///< min V0 pT
+  float mixedV0CausalityRTolerance = 2.f;  ///< V0 radius cannot exceed the innermost point of its legs by more than this value
+  float mixedV0MaxDCAXYToMeanVertex = 1.f; ///< max DCA of V0 from beam line (mean vertex)
+  float mixedV0MinCosPA = 0.998f;          ///< min cos of PA to PV
+  float mixedV0MaxChi2 = 0.1f;             ///< max dca from prongs to vertex (instead of maxChi2)
+  float mixedV0MaxDZIni = 8.f;             ///< instead of maxDZIni
+  float mixedV0MaxDXYIni = 8.f;            ///< instead of maxDXYIni
+  float mixedV0SeedMaxDZ = 2.f;            ///< seed: max Z difference of the legs at the crossing
+  float mixedV0SeedMaxDXY = 0.5f;          ///< seed: max gap between the circles if they do not cross
+  float mixedV0SeedRSlack = 2.f;           ///< seed: margin added to the max radius
+  // both modes
+  float retryV0SeedMassScale = 2.f; ///< seed: max mass difference to the hypothesis in units of its margin
+
   uint8_t mITSSAminNclu = 6;             // global requirement of at least this many ITS clusters if no TPC info present (N.B.: affects all secondary vertexing)
   uint8_t mITSSAminNcluCascades = 6;     // require at least this many ITS clusters if no TPC info present for cascade finding.
   bool mRejectITSonlyOBtrack = false;    // reject tracks in OB with 4 hits (keep false for more low pt conversions)

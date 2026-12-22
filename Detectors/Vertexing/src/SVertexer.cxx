@@ -65,6 +65,11 @@ void SVertexer::process(const o2::globaltracking::RecoContainer& recoData, o2::f
     mPVMCLabels = recoData.getPrimaryVertexMCLabels();
   }
 #endif
+  const bool retryV0s = mSVParams->farV0Mode || mSVParams->mixedV0Mode;
+  if (retryV0s) {
+    prepareSeedHelices();
+    mV0ModeStat.assign(mNThreads, {});
+  }
   if (mStrTracker) {
     mStrTracker->loadData(recoData);
     mStrTracker->prepareITStracks();
@@ -94,8 +99,21 @@ void SVertexer::process(const o2::globaltracking::RecoContainer& recoData, o2::f
 #else
       int iThread = 0;
 #endif
-      checkV0(seedP, seedN, itp, itn, iThread);
+      if (!seedP.farOnly && !seedN.farOnly && checkV0(seedP, seedN, itp, itn, iThread)) {
+        continue;
+      }
+      if (const auto mode = retryV0s ? getRetryMode(seedP, seedN) : Standard; mode != Standard) {
+        auto& stat = mV0ModeStat[iThread];
+        stat.tried[mode]++;
+        if (checkV0Seed(seedP, seedN, itp, itn, mode)) {
+          stat.fitted[mode]++;
+          stat.stored[mode] += checkV0(seedP, seedN, itp, itn, iThread, mode);
+        }
+      }
     }
+  }
+  if (retryV0s) {
+    reportV0Modes();
   }
 #ifdef _FILL_SV_POOL_REJECTIONS_
   for (auto& m : mV0RejectionsTmp) { // merge per-thread maps (same GID pair can be checked more than once, e.g. for TPC clones of different vertices)
@@ -312,6 +330,7 @@ void SVertexer::updateTimeDependentParams()
     mMaxTgl2Casc = mSVParams->maxTglCasc * mSVParams->maxTglCasc;
     mMinPt23Body = mSVParams->minPt3Body * mSVParams->minPt3Body;
     mMaxTgl23Body = mSVParams->maxTgl3Body * mSVParams->maxTgl3Body;
+    setupV0Modes();
     setupThreads();
   }
   auto bz = o2::base::Propagator::Instance()->getNominalBz();
@@ -629,12 +648,184 @@ void SVertexer::buildT2V(const o2::globaltracking::RecoContainer& recoData) // a
 }
 
 //__________________________________________________________________
-bool SVertexer::checkV0(const TrackCand& seedP, const TrackCand& seedN, int iP, int iN, int ithread)
+SVertexer::V0Mode SVertexer::getRetryMode(const TrackCand& seedP, const TrackCand& seedN) const
+{
+  // mode in which the pair not stored by the standard selection should be tried again, Standard: none
+  const bool tpcNoITSP = seedP.hasTPC && !seedP.hasITS(), tpcNoITSN = seedN.hasTPC && !seedN.hasITS();
+  if (tpcNoITSP && tpcNoITSN) {
+    const bool bothTPCOnly = seedP.gid.getSource() == GIndex::TPC && seedN.gid.getSource() == GIndex::TPC;
+    return mSVParams->farV0Mode && (mSVParams->farV0BothTPCOnly || !bothTPCOnly) ? Far : Standard;
+  }
+  if ((tpcNoITSP && seedN.hasITS()) || (tpcNoITSN && seedP.hasITS())) {
+    return mSVParams->mixedV0Mode && !seedP.farOnly && !seedN.farOnly ? Mixed : Standard;
+  }
+  return Standard;
+}
+
+//__________________________________________________________________
+void SVertexer::setupV0Modes()
+{
+  const auto& par = *mSVParams;
+  auto& far = mV0ModeCuts[Far];
+  const float farSeedMinR = std::max(0.f, par.farV0MinR - par.farV0SeedRSlack);
+  far.seedMinR2 = farSeedMinR * farSeedMinR;
+  far.seedMaxR = par.farV0MaxRIni;
+  far.seedRMargin = par.farV0CausalityRTolerance + par.farV0SeedRSlack;
+  far.seedMaxDZ = par.farV0SeedMaxDZ;
+  far.seedMaxDXY = par.farV0SeedMaxDXY;
+  far.fitMaxR = par.farV0MaxRIni;
+  far.fitMaxDZIni = par.maxDZIni;
+  far.fitMaxDXYIni = par.maxDXYIni;
+  far.fitMaxChi2 = par.maxChi2;
+  far.minR2 = std::max(mMinR2ToMeanVertex, par.farV0MinR * par.farV0MinR);
+  far.minPt2 = mMinPt2V0;
+  far.maxDCAXY = par.farV0MaxDCAXYToMeanVertex;
+  far.causalityRTolerance = par.farV0CausalityRTolerance;
+  far.minCosPA = par.farV0MinCosPA;
+
+  auto& mixed = mV0ModeCuts[Mixed];
+  mixed.minR2 = std::max(mMinR2ToMeanVertex, par.mixedV0MinR * par.mixedV0MinR);
+  mixed.seedMinR2 = mixed.minR2;
+  mixed.seedMaxR = par.maxRIni;
+  mixed.seedRMargin = par.mixedV0CausalityRTolerance + par.mixedV0SeedRSlack;
+  mixed.seedMaxDZ = par.mixedV0SeedMaxDZ;
+  mixed.seedMaxDXY = par.mixedV0SeedMaxDXY;
+  mixed.fitMaxR = par.maxRIni;
+  mixed.fitMaxDZIni = par.mixedV0MaxDZIni;
+  mixed.fitMaxDXYIni = par.mixedV0MaxDXYIni;
+  mixed.fitMaxChi2 = par.mixedV0MaxChi2;
+  mixed.minPt2 = std::max(mMinPt2V0, par.mixedV0MinPt * par.mixedV0MinPt);
+  mixed.maxDCAXY = par.mixedV0MaxDCAXYToMeanVertex;
+  mixed.causalityRTolerance = par.mixedV0CausalityRTolerance;
+  mixed.minCosPA = par.mixedV0MinCosPA;
+}
+
+//__________________________________________________________________
+void SVertexer::prepareSeedHelices()
+{
+  // done once per TF since the seed cuts are evaluated for millions of pairs
+  for (int pn = 0; pn < 2; pn++) {
+    auto& helices = mSeedHelices[pn];
+    helices.clear();
+    helices.reserve(mTracksPool[pn].size());
+    for (const auto& trc : mTracksPool[pn]) {
+      o2::math_utils::CircleXYf_t circle;
+      float sna, csa;
+      trc.getCircleParams(mBz, circle, sna, csa);
+      const auto pos = trc.getXYZGlo();
+      std::array<float, 3> p{};
+      trc.getPxPyPzGlo(p);
+      const float sense = (pos.X() - circle.xC) * p[1] - (pos.Y() - circle.yC) * p[0] > 0.f ? 1.f : -1.f;
+      helices.emplace_back(SeedHelix{circle.xC, circle.yC, circle.rC, sense, pos.X(), pos.Y(), pos.Z(), trc.getPt(), trc.getTgl()});
+    }
+  }
+}
+
+//__________________________________________________________________
+void SVertexer::reportV0Modes() const
+{
+  V0ModeStat sum;
+  for (const auto& stat : mV0ModeStat) {
+    for (int mode = 0; mode < NV0Modes; mode++) {
+      sum.tried[mode] += stat.tried[mode];
+      sum.fitted[mode] += stat.fitted[mode];
+      sum.stored[mode] += stat.stored[mode];
+    }
+  }
+  if (mSVParams->farV0Mode) {
+    LOGP(info, "Far V0 mode: {} pairs tried, {} passed the seed cuts, {} V0s stored", sum.tried[Far], sum.fitted[Far], sum.stored[Far]);
+  }
+  if (mSVParams->mixedV0Mode) {
+    LOGP(info, "Mixed V0 mode: {} pairs tried, {} passed the seed cuts, {} V0s stored", sum.tried[Mixed], sum.fitted[Mixed], sum.stored[Mixed]);
+  }
+}
+
+//__________________________________________________________________
+bool SVertexer::checkV0Seed(const TrackCand& seedP, const TrackCand& seedN, int iP, int iN, V0Mode mode) const
+{
+  // Fast cuts on a pair of the Far or Mixed mode before feeding it to DCAFitter: the circles of the legs should cross (or nearly touch)
+  // at allowed radius, with the legs being there close in Z, and their total momentum pointing to the beam line and giving the mass of
+  // K0s, Lambda or anti-Lambda.
+  const auto& cuts = mV0ModeCuts[mode];
+  const auto& helP = mSeedHelices[POS][iP];
+  const auto& helN = mSeedHelices[NEG][iN];
+  if (helP.rC <= 0.f || helN.rC <= 0.f) { // no curvature, no momentum
+    return false;
+  }
+  const float innerP = seedP.rInnerUpdate > 0.f ? seedP.rInnerUpdate : seedP.minR, innerN = seedN.rInnerUpdate > 0.f ? seedN.rInnerUpdate : seedN.minR;
+  const float maxR = std::min(cuts.seedMaxR, std::min(innerP, innerN) + cuts.seedRMargin);
+  const double minR2 = cuts.seedMinR2, maxR2 = maxR * maxR;
+
+  // Double precision: the circles of high-pT tracks have radii of many meters, the squares of which would be too coarse in float.
+  const double rP = helP.rC, rN = helN.rC, dxC = double(helN.xC) - helP.xC, dyC = double(helN.yC) - helP.yC, d2 = dxC * dxC + dyC * dyC;
+  const double sumR = rP + rN, difR = std::abs(rP - rN), maxGap = cuts.seedMaxDXY;
+  if (d2 < 1e-6 || d2 > (sumR + maxGap) * (sumR + maxGap) || (difR > maxGap && d2 < (difR - maxGap) * (difR - maxGap))) {
+    return false; // concentric, or separated / one inside the other by more than allowed gap
+  }
+
+  auto checkPoint = [&](double xd, double yd) {
+    const float x = xd, y = yd, dx = x - mMeanVertex.getX(), dy = y - mMeanVertex.getY(), r2 = dx * dx + dy * dy;
+    if (r2 < minR2 || r2 > maxR2) {
+      return false;
+    }
+    auto getMomentum = [x, y](const SeedHelix& h) {
+      const float f = h.sense * h.pt / h.rC;
+      return std::array<float, 3>{-(y - h.yC) * f, (x - h.xC) * f, h.tgl * h.pt};
+    };
+    const auto pP = getMomentum(helP), pN = getMomentum(helN);
+    const float px = pP[0] + pN[0], py = pP[1] + pN[1], pz = pP[2] + pN[2], pt2 = px * px + py * py;
+    // cuts on DCA to the beam line and on the pointing in the transverse plane, avoiding sqrt
+    const float cross = dx * py - dy * px, dot = dx * px + dy * py, minCos = mSVParams->minCosPAXYMeanVertex;
+    if (pt2 <= 0.f || cross * cross > cuts.maxDCAXY * cuts.maxDCAXY * pt2 || (minCos > 0.f && (dot < 0.f || dot * dot < minCos * minCos * r2 * pt2))) {
+      return false;
+    }
+    const float p2P = pP[0] * pP[0] + pP[1] * pP[1] + pP[2] * pP[2], p2N = pN[0] * pN[0] + pN[1] * pN[1] + pN[2] * pN[2], pt = std::sqrt(pt2);
+    bool goodMass = false;
+    for (int ipid = K0; ipid <= AntiLambda && !goodMass; ipid++) {
+      const auto& hyp = mV0Hyps[ipid];
+      goodMass = std::abs(hyp.calcMass(p2P, p2N, pt2 + pz * pz) - hyp.getMassV0Hyp()) < mSVParams->retryV0SeedMassScale * hyp.getMargin(pt);
+    }
+    if (!goodMass) {
+      return false;
+    }
+    auto getZ = [x, y](const SeedHelix& h) {
+      const float vx = x - h.xC, vy = y - h.yC, wx = h.x - h.xC, wy = h.y - h.yC;
+      return h.z - h.tgl * h.sense * h.rC * std::atan2(vx * wy - vy * wx, vx * wx + vy * wy);
+    };
+    return std::abs(getZ(helP) - getZ(helN)) <= cuts.seedMaxDZ;
+  };
+
+  if (d2 > sumR * sumR) { // separated circles: middle of the gap
+    const double d = std::sqrt(d2), s = 0.5 * (d + rP - rN) / d;
+    return checkPoint(helP.xC + s * dxC, helP.yC + s * dyC);
+  }
+  if (d2 < difR * difR) { // one inside the other: middle between the closest points
+    const double s = 0.5 * (rP > rN ? 1. : -1.) * sumR / std::sqrt(d2);
+    return checkPoint(0.5 * (double(helP.xC) + helN.xC) + s * dxC, 0.5 * (double(helP.yC) + helN.yC) + s * dyC);
+  }
+  // Crossing circles: the points are at cP + a*u +- h*n, with u being the unit vector between the centers cP and cN and n normal to it.
+  // Their squared distances to the mean vertex are A +- sqrt(B2). Check first w/o sqrt if any of them can be at allowed radius.
+  const double k = rP * rP - rN * rN + d2;     // 2*a*d
+  const double h2 = 4. * rP * rP * d2 - k * k; // (2*h*d)^2
+  const double cx = double(helP.xC) - mMeanVertex.getX(), cy = double(helP.yC) - mMeanVertex.getY(), cross = cx * dyC - cy * dxC;
+  const double A = cx * cx + cy * cy + rP * rP + k * (cx * dxC + cy * dyC) / d2, B2 = h2 * cross * cross / (d2 * d2);
+  const double below = minR2 - A, above = A - maxR2, around = std::max(-below, -above);
+  if ((below > 0. && B2 < below * below) || (above > 0. && B2 < above * above) || B2 > around * around) { // both below, both above or on different sides
+    return false;
+  }
+  const double a = 0.5 * k / d2, h = 0.5 * std::sqrt(std::max(0., h2)) / d2;
+  const double x0 = helP.xC + a * dxC, y0 = helP.yC + a * dyC;
+  return checkPoint(x0 - h * dyC, y0 + h * dxC) || checkPoint(x0 + h * dyC, y0 - h * dxC);
+}
+
+//__________________________________________________________________
+bool SVertexer::checkV0(const TrackCand& seedP, const TrackCand& seedN, int iP, int iN, int ithread, V0Mode mode)
 {
   auto& fitterV0 = mFitterV0[ithread];
-  // pair rejection info is collected only in MC, for the pairs of likely daughters of the same MC particle
+  const V0ModeCuts* modeCuts = mode == Standard ? nullptr : &mV0ModeCuts[mode]; // K0s / Lambda only selections replacing the standard ones
+  // pair rejection info is collected only in MC, for the pairs of likely daughters of the same MC particle. It refers to the Standard mode only
 #ifdef _FILL_SV_POOL_REJECTIONS_
-  const bool mcPair = mUseMC && isSameMCParent(iP, iN);
+  const bool mcPair = !modeCuts && mUseMC && isSameMCParent(iP, iN);
   const o2::MCCompLabel mcLab = mcPair ? mPoolMCLabels[POS][iP] : o2::MCCompLabel{};
   if (mcPair) {
     mV0RejectionsTmp[ithread][o2::dataformats::V0RejRecord::getV0RejectionKey(seedP.gid, seedN.gid)] |= V0RejBit(V0Checked);
@@ -646,7 +837,8 @@ bool SVertexer::checkV0(const TrackCand& seedP, const TrackCand& seedN, int iP, 
   bool pvMatchInList = false;                   // MC event of some vertex compatible with both prongs coincides with their event
   // Fast rough cuts on pairs before feeding to DCAFitter, tracks are not in the same Frame or at same X
   bool isTPConly = (seedP.gid.getSource() == GIndex::TPC || seedN.gid.getSource() == GIndex::TPC);
-  if (mSVParams->mTPCTrackPhotonTune && isTPConly) {
+  const bool photonOnly = mSVParams->mTPCTrackPhotonTune && isTPConly && !modeCuts;
+  if (photonOnly) {
     // Check if Tgl is close enough
     if (std::abs(seedP.getTgl() - seedN.getTgl()) > mSVParams->maxV0TglAbsDiff) {
       LOG(debug) << "RejTgl";
@@ -681,12 +873,18 @@ bool SVertexer::checkV0(const TrackCand& seedP, const TrackCand& seedN, int iP, 
     fitterV0.setMaxDXYIni(mSVParams->mTPCTrackMaxDXYIni);
     fitterV0.setMaxChi2(mSVParams->getTPCPhotonMaxChi2());
     fitterV0.setCollinearMode(mSVParams->mCollinearType);
+  } else if (modeCuts) {
+    fitterV0.setMaxR(modeCuts->fitMaxR);
+    fitterV0.setMaxDZIni(modeCuts->fitMaxDZIni);
+    fitterV0.setMaxDXYIni(modeCuts->fitMaxDXYIni);
+    fitterV0.setMaxChi2(modeCuts->fitMaxChi2);
   }
 
   // feed DCAFitter
   int nCand = fitterV0.process(seedP, seedN);
-  if (mSVParams->mTPCTrackPhotonTune && isTPConly) {
+  if (photonOnly || modeCuts) {
     // Reset immediately to the defaults
+    fitterV0.setMaxR(mSVParams->maxRIni);
     fitterV0.setMaxDZIni(mSVParams->maxDZIni);
     fitterV0.setMaxDXYIni(mSVParams->maxDXYIni);
     fitterV0.setMaxChi2(mSVParams->maxChi2);
@@ -701,7 +899,7 @@ bool SVertexer::checkV0(const TrackCand& seedP, const TrackCand& seedN, int iP, 
   // validate V0 radial position
   // check closeness to the beam-line
   float dxv0 = v0XYZ[0] - mMeanVertex.getX(), dyv0 = v0XYZ[1] - mMeanVertex.getY(), r2v0 = dxv0 * dxv0 + dyv0 * dyv0;
-  if (r2v0 < mMinR2ToMeanVertex) {
+  if (r2v0 < (modeCuts ? modeCuts->minR2 : mMinR2ToMeanVertex)) {
     LOG(debug) << "RejMinR2ToMeanVertex";
     return rejectV0(mcPair, seedP, seedN, ithread, V0RejMinR2ToMeanVertex);
   }
@@ -711,8 +909,11 @@ bool SVertexer::checkV0(const TrackCand& seedP, const TrackCand& seedN, int iP, 
   // would reject V0s whose TPC track misses its inner part.
   const float drv0PUp = seedP.rInnerUpdate > 0.f ? rv0 - seedP.rInnerUpdate : drv0P;
   const float drv0NUp = seedN.rInnerUpdate > 0.f ? rv0 - seedN.rInnerUpdate : drv0N;
-  if (drv0PUp > mSVParams->causalityRTolerance || drv0P < -mSVParams->maxV0ToProngsRDiff ||
-      drv0NUp > mSVParams->causalityRTolerance || drv0N < -mSVParams->maxV0ToProngsRDiff) {
+  const float causalityRTolerance = modeCuts ? modeCuts->causalityRTolerance : mSVParams->causalityRTolerance;
+  // in the Mixed mode the lower side is not checked for the leg w/o ITS: its ITS part may be just not matched
+  const bool checkLowerP = mode != Mixed || seedP.hasITS(), checkLowerN = mode != Mixed || seedN.hasITS();
+  if (drv0PUp > causalityRTolerance || (checkLowerP && drv0P < -mSVParams->maxV0ToProngsRDiff) ||
+      drv0NUp > causalityRTolerance || (checkLowerN && drv0N < -mSVParams->maxV0ToProngsRDiff)) {
     LOG(debug) << "RejCausality " << drv0PUp << " " << drv0P << " " << drv0NUp << " " << drv0N;
     return rejectV0(mcPair, seedP, seedN, ithread, V0RejCausality);
   }
@@ -738,7 +939,7 @@ bool SVertexer::checkV0(const TrackCand& seedP, const TrackCand& seedN, int iP, 
     fitterV0.createParentTrackPar(cand).getPxPyPzGlo(pV0);
   }
   float pt2V0 = pV0[0] * pV0[0] + pV0[1] * pV0[1], prodXYv0 = dxv0 * pV0[0] + dyv0 * pV0[1], tDCAXY = prodXYv0 / pt2V0;
-  if (pt2V0 < mMinPt2V0) { // pt cut
+  if (pt2V0 < (modeCuts ? modeCuts->minPt2 : mMinPt2V0)) { // pt cut
     LOG(debug) << "RejPt2 " << pt2V0;
     return rejectV0(mcPair, seedP, seedN, ithread, V0RejPt2);
   }
@@ -750,10 +951,13 @@ bool SVertexer::checkV0(const TrackCand& seedP, const TrackCand& seedN, int iP, 
   // apply mass selections
   float p2Pos = pP[0] * pP[0] + pP[1] * pP[1] + pP[2] * pP[2], p2Neg = pN[0] * pN[0] + pN[1] * pN[1] + pN[2] * pN[2];
 
-  bool goodHyp = false, photonOnly = mSVParams->mTPCTrackPhotonTune && isTPConly;
+  bool goodHyp = false;
   std::array<bool, NHypV0> hypCheckStatus{};
-  int nPID = photonOnly ? (Photon + 1) : NHypV0;
-  for (int ipid = 0; (ipid < nPID) && mSVParams->checkV0Hypothesis; ipid++) {
+  const int firstPID = modeCuts ? K0 : Photon, nPID = photonOnly ? (Photon + 1) : (modeCuts ? (AntiLambda + 1) : NHypV0);
+  if (modeCuts && mV0Hyps[Photon].check(p2Pos, p2Neg, p2V0Prongs, ptV0Prongs)) { // photons are left to the standard selection
+    return false;
+  }
+  for (int ipid = firstPID; (ipid < nPID) && mSVParams->checkV0Hypothesis; ipid++) {
     if (mV0Hyps[ipid].check(p2Pos, p2Neg, p2V0Prongs, ptV0Prongs)) {
       goodHyp = hypCheckStatus[ipid] = true;
     }
@@ -783,12 +987,12 @@ bool SVertexer::checkV0(const TrackCand& seedP, const TrackCand& seedN, int iP, 
   }
 
   // we want to reconstruct the 3 body decay of hypernuclei starting from the V0 of a proton and a pion (e.g. H3L->d + (p + pi-), or He4L->He3 + (p + pi-)))
-  bool checkFor3BodyDecays = mEnable3BodyDecays &&
+  bool checkFor3BodyDecays = mEnable3BodyDecays && !modeCuts &&
                              (!mSVParams->checkV0Hypothesis || good3bodyV0Hyp) &&
                              (pt2V0 > 0.5) &&
                              (!mSVParams->mSkipTPCOnly3Body || !isTPConly);
   bool rejectAfter3BodyCheck = false; // To reject v0s which can be 3-body decay candidates but not cascade or v0
-  bool checkForCascade = mEnableCascades &&
+  bool checkForCascade = mEnableCascades && !modeCuts &&
                          (!mSVParams->mSkipTPCOnlyCascade || !usesTPCOnly) &&
                          r2v0 < mMaxR2ToMeanVertexCascV0 &&
                          (!mSVParams->checkV0Hypothesis || (goodLamForCascade || goodALamForCascade) &&
@@ -826,7 +1030,8 @@ bool SVertexer::checkV0(const TrackCand& seedP, const TrackCand& seedN, int iP, 
     }
   }
 
-  if (dca2 > mMaxDCAXY2ToMeanVertex || cosPAXY < mSVParams->minCosPAXYMeanVertex) {
+  const float maxDCAXY2 = modeCuts ? modeCuts->maxDCAXY * modeCuts->maxDCAXY : mMaxDCAXY2ToMeanVertex;
+  if (dca2 > maxDCAXY2 || cosPAXY < mSVParams->minCosPAXYMeanVertex) {
     if (checkForCascade) {
       rejectIfNotCascade = true;
       rejIfNotCasc |= V0RejBit(V0RejDCAXY);
@@ -834,7 +1039,7 @@ bool SVertexer::checkV0(const TrackCand& seedP, const TrackCand& seedN, int iP, 
       rejectAfter3BodyCheck = true;
       rejAfter3Body |= V0RejBit(V0RejDCAXY);
     } else {
-      if (mSVParams->mTPCTrackPhotonTune && isTPConly) {
+      if (photonOnly) {
         // Check for looser cut for tpc-only photons only
         if (dca2 > mSVParams->mTPCTrackMaxDCAXY2ToMeanVertex) {
           return rejectV0(mcPair, seedP, seedN, ithread, V0RejDCAXY);
@@ -847,7 +1052,7 @@ bool SVertexer::checkV0(const TrackCand& seedP, const TrackCand& seedN, int iP, 
 
   auto vlist = seedP.vBracket.getOverlap(seedN.vBracket); // indices of vertices shared by both seeds
   bool candFound = false;
-  auto bestCosPA = checkForCascade ? mSVParams->minCosPACascV0 : mSVParams->minCosPA;
+  auto bestCosPA = checkForCascade ? mSVParams->minCosPACascV0 : (modeCuts ? modeCuts->minCosPA : mSVParams->minCosPA);
   bestCosPA = checkFor3BodyDecays ? std::min(mSVParams->minCosPA3bodyV0, bestCosPA) : bestCosPA;
   V0 v0new;
   V0Index v0Idxnew;
@@ -971,7 +1176,7 @@ int SVertexer::checkCascades(const V0Index& v0Idx, const V0& v0, float rv0, std:
       continue; // skip the track used by V0
     }
     auto& bach = tracks[it];
-    if (mSVParams->mSkipTPCOnlyCascade && (bach.gid.getSource() == GIndex::TPC)) {
+    if ((mSVParams->mSkipTPCOnlyCascade && (bach.gid.getSource() == GIndex::TPC)) || bach.farOnly) {
       continue; // reject TPC-only bachelors
     }
     if (!bach.hasTPC && bach.nITSclu < mSVParams->mITSSAminNcluCascades) {
@@ -1147,7 +1352,7 @@ int SVertexer::check3bodyDecays(const V0Index& v0Idx, const V0& v0, float rv0, s
       continue; // skip the track used by V0
     }
     auto& bach = tracks[it];
-    if (mSVParams->mSkipTPCOnly3Body && (bach.gid.getSource() == GIndex::TPC)) {
+    if ((mSVParams->mSkipTPCOnly3Body && (bach.gid.getSource() == GIndex::TPC)) || bach.farOnly) {
       continue; // reject TPC-only bachelors
     }
     if (bach.vBracket > v0vlist.getMax()) {
@@ -1426,7 +1631,11 @@ bool SVertexer::processTPCTrack(const o2::tpc::TrackTPC& trTPC, GIndex gid, int 
 
     if (dCls || dDPV || dRD2) {
       flagPoolRejection(gid, vtxid, dCls ? RejTPCPhotonNCls : (dDPV ? RejTPCPhotonDPV : RejTPCPhotonRD2));
-      mTracksPool[posneg].pop_back();
+      if (mSVParams->farV0Mode && mSVParams->farV0KeepTPCTracks) {
+        trLoc.farOnly = true;
+      } else {
+        mTracksPool[posneg].pop_back();
+      }
       return true;
     }
   }
