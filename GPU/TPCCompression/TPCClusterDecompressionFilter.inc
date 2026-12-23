@@ -26,9 +26,6 @@
 #include <atomic>
 #include <cmath>
 #include <stdexcept>
-#ifdef WITH_OPENMP
-#include <omp.h>
-#endif
 
 namespace o2::gpu
 {
@@ -40,7 +37,7 @@ struct GPUTPCClusterInputFilter {                                       // Filte
 
 struct TPCClusterDecompressionFilter {
   template <class F, class T>
-  static inline void runFilter(const GPUParam& param, const T& fastTransform, const o2::tpc::CompressedClusters& clusters, o2::tpc::CompressedClusters& clustersFiltered, std::vector<bool>& rejectHits, std::vector<bool>& rejectTracks, std::vector<bool>& rejectTrackHits, std::vector<bool>& rejectTrackHitsReduced,
+  static inline void runFilter(const GPUParam& param, const T& fastTransform, const o2::tpc::CompressedClusters& clusters, o2::tpc::CompressedClusters& clustersFiltered, std::vector<uint8_t>& rejectHits, std::vector<uint8_t>& rejectTracks, std::vector<uint8_t>& rejectTrackHits, std::vector<uint8_t>& rejectTrackHitsReduced,
                                std::vector<std::pair<std::vector<uint32_t>, std::vector<uint16_t>>>& tmpBuffer, int32_t nThreads, uint32_t firstTForbit, F&& chkFunc, float etaFactor, float maxZ)
   {
     tmpBuffer.resize(std::max<int32_t>(nThreads, 1));
@@ -50,6 +47,7 @@ struct TPCClusterDecompressionFilter {
     if (clusters.nTracks && clusters.maxTimeBin != -1e6 && clusters.maxTimeBin != param.continuousMaxTimeBin) {
       throw std::runtime_error("Configured max time bin does not match value used for track model encoding");
     }
+    // Not std::vector<bool>: the threads write into neighboring elements
     rejectHits.resize(clusters.nUnattachedClusters);
     rejectTracks.resize(clusters.nTracks);
     rejectTrackHits.resize(clusters.nAttachedClusters);
@@ -114,21 +112,17 @@ struct TPCClusterDecompressionFilter {
       }
     }
 
+    const uint32_t rowsPerBuffer = std::max<uint32_t>(1, (clusters.nSliceRows + tmpBuffer.size() - 1) / tmpBuffer.size()); // Consecutive rows go to the same buffer, to ensure correct order of the final vector
 #ifdef WITH_OPENMP
-#pragma omp parallel for num_threads(nThreads) schedule(static, (GPUTPCGeometry::NSECTORS + nThreads - 1) / nThreads) // Static round-robin scheduling with one chunk per thread to ensure correct order of the final vector
+#pragma omp parallel for num_threads(nThreads) schedule(static, rowsPerBuffer) // One chunk per buffer, so that no buffer is used by 2 threads
 #endif
     for (uint32_t ii = 0; ii < clusters.nSliceRows; ii++) {
       uint32_t i = ii / GPUTPCGeometry::NROWS;
       uint32_t j = ii % GPUTPCGeometry::NROWS;
       o2::tpc::ClusterNative preCl;
-#ifdef WITH_OPENMP
-      int32_t myThread = omp_get_thread_num();
-#else
-      int32_t myThread = 0;
-#endif
       uint32_t count = 0;
       const float x = GPUTPCGeometry::Row2X(j);
-      auto checker = [i, j, firstIR, totalT, x, etaFactor, maxZ, &fastTransform, &preCl, &count, &outBuffer = tmpBuffer[myThread], &rejectHits, &clustersFiltered, &chkFunc](const o2::tpc::ClusterNative& cl, uint32_t k) {
+      auto checker = [i, j, firstIR, totalT, x, etaFactor, maxZ, &fastTransform, &preCl, &count, &outBuffer = tmpBuffer[ii / rowsPerBuffer], &rejectHits, &clustersFiltered, &chkFunc](const o2::tpc::ClusterNative& cl, uint32_t k) {
         const float y = GPUTPCGeometry::LinearPad2Y(i, j, cl.getPad());
         const float r = sqrtf(x * x + y * y);
         const float maxz = r * etaFactor + maxZ;

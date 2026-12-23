@@ -127,7 +127,7 @@ class CTFCoder final : public o2::ctf::CTFCoderBase
 
   /// entropy-encode compressed clusters to flat buffer
   template <typename VEC>
-  o2::ctf::CTFIOSize encode(VEC& buff, const CompressedClusters& ccl, const CompressedClusters& cclFiltered, const detail::TriggerInfo& trigComp, std::vector<bool>* rejectHits = nullptr, std::vector<bool>* rejectTracks = nullptr, std::vector<bool>* rejectTrackHits = nullptr, std::vector<bool>* rejectTrackHitsReduced = nullptr);
+  o2::ctf::CTFIOSize encode(VEC& buff, const CompressedClusters& ccl, const CompressedClusters& cclFiltered, const detail::TriggerInfo& trigComp, std::vector<uint8_t>* rejectHits = nullptr, std::vector<uint8_t>* rejectTracks = nullptr, std::vector<uint8_t>* rejectTrackHits = nullptr, std::vector<uint8_t>* rejectTrackHitsReduced = nullptr);
 
   template <typename VEC, typename TRIGVEC>
   o2::ctf::CTFIOSize decode(const CTF::base& ec, VEC& buff, TRIGVEC& buffTrig);
