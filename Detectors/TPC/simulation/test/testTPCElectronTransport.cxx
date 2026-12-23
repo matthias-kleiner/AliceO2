@@ -143,5 +143,36 @@ BOOST_AUTO_TEST_CASE(ElectronAttatchment_test_1)
   BOOST_CHECK_CLOSE(lostElectrons / nEvents,
                     gasParam.AttCoeff * gasParam.OxygenCont * driftTime, 0.5);
 }
+
+/// \brief Test of keepSide
+/// Electrons moved across the central electrode stay on their side and drift longer
+BOOST_AUTO_TEST_CASE(ElectronTransport_keepSide_test)
+{
+  auto& gasParam = ParameterGas::Instance();
+  auto& detParam = ParameterDetector::Instance();
+  static ElectronTransport& electronTransport = ElectronTransport::instance();
+  const float distance = 0.3f;
+
+  for (const auto side : {Side::A, Side::C}) {
+    const float zSign = (side == Side::A) ? 1.f : -1.f;
+
+    // on the right side: nothing changes
+    GlobalPosition3D pos(100.f, 10.f, zSign * distance);
+    BOOST_CHECK(electronTransport.keepSide(pos, side) == 0.f);
+    BOOST_CHECK(pos.Z() == zSign * distance);
+
+    // moved across the central electrode
+    pos.SetZ(-zSign * distance);
+    const float extraDriftTime = electronTransport.keepSide(pos, side);
+    BOOST_CHECK(zSign * pos.Z() > 0.f);
+    BOOST_CHECK_SMALL(electronTransport.getDriftTime(pos.Z()) + extraDriftTime - (detParam.TPClength + distance) / gasParam.DriftV, 1E-3f);
+
+    // the diffusion does not change the side either
+    for (int i = 0; i < 1000; ++i) {
+      float driftTime = 0.f;
+      BOOST_CHECK(zSign * electronTransport.getElectronDrift(pos, driftTime).Z() > 0.f);
+    }
+  }
+}
 } // namespace tpc
 } // namespace o2

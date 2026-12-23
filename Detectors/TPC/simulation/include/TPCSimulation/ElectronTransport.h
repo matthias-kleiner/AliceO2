@@ -60,6 +60,12 @@ class ElectronTransport
   /// \return GlobalPosition3D with position of the electrons after the drift taking into account diffusion
   GlobalPosition3D getElectronDrift(GlobalPosition3D posEle, float& driftTime);
 
+  /// Put an electron, which was moved across the central electrode by the distortions, back next to the central electrode on its side
+  /// \param posEle position of the electron, z is changed if it is on the wrong side
+  /// \param side side of the TPC on which the electron was created
+  /// \return additional drift time for the distance behind the central electrode, 0 if the electron is on its side
+  float keepSide(GlobalPosition3D& posEle, const Side side) const;
+
   /// Drift of electrons in electric field taking into account diffusion with 3 sigma of the width
   /// \param posEle GlobalPosition3D with start position of the electrons
   /// \return GlobalPosition3D with position of the electrons after the drift taking into account diffusion with
@@ -102,6 +108,18 @@ inline float ElectronTransport::getDriftTime(float zPos, float signChange) const
 {
   float time = (mDetParam->TPClength - signChange * std::abs(zPos)) / mVDrift;
   return time;
+}
+
+inline float ElectronTransport::keepSide(GlobalPosition3D& posEle, const Side side) const
+{
+  constexpr float zMin = 1.e-4f; // distance to the central electrode [cm], z must not be 0: its sign defines the side
+  const float zSign = (side == Side::A) ? 1.f : -1.f;
+  if (zSign * posEle.Z() >= 0.f) {
+    return 0.f;
+  }
+  const float extraDriftTime = getDriftTime(posEle.Z(), -1.f) - getDriftTime(0.f);
+  posEle.SetZ(zSign * zMin);
+  return extraDriftTime;
 }
 } // namespace tpc
 } // namespace o2

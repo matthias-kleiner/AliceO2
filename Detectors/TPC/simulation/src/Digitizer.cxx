@@ -170,6 +170,9 @@ void Digitizer::process(const std::vector<o2::tpc::HitGroup>& hits,
         mSpaceCharge->distortElectron(posEle, (mUseScaledDistortions ? nullptr : mSpaceChargeDer), mLumiScaleFactor);
       }
 
+      // the distortions can move an electron across the central electrode, which only means a longer drift
+      const float extraDriftTime = mDistortionScaleType ? electronTransport.keepSide(posEle, mSector.side()) : 0.f;
+
       /// Remove electrons that end up more than three sigma of the hit's average diffusion away from the current sector
       /// boundary
       if (electronTransport.isCompletelyOutOfSectorCoarseElectronDrift(posEle, mSector)) {
@@ -188,6 +191,7 @@ void Digitizer::process(const std::vector<o2::tpc::HitGroup>& hits,
 
         /// Drift and Diffusion
         const GlobalPosition3D posEleDiff = electronTransport.getElectronDrift(posEle, driftTime);
+        driftTime += extraDriftTime;
         const float eleTime = driftTime + hitTime; /// in us
         if (eleTime >= maxEleTime) {
           // LOG(warning) << "Skipping electron with driftTime " << driftTime << " from hit at time " << hitTime;
