@@ -70,7 +70,7 @@ void VDriftHelper::accountLaserCalibration(const LtrCalibData* calib, long fallB
     return;
   }
   if (!calib->isValid()) {
-    LOGP(warn, "Ignoring invalid laser calibration (corrections: A-side={}, C-side={}, NTracks: A-side={} C-side={})", calib->dvCorrectionA, calib->dvCorrectionC, calib->nTracksA, calib->nTracksC);
+    LOGP(error, "Ignoring invalid laser calibration (corrections: A-side={}, C-side={}, relative difference {:.3f}, maximum {}; NTracks: A-side={} C-side={}), created at {}", calib->dvCorrectionA, calib->dvCorrectionC, calib->getSideDiff(), LtrCalibData::MaxSideDiff, calib->nTracksA, calib->nTracksC, calib->creationTime);
     return;
   }
   // old entries of laser calib have no update time assigned

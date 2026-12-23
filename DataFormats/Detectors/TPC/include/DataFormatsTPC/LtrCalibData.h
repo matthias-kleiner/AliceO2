@@ -21,6 +21,8 @@
 
 #include <fairlogger/Logger.h>
 #include <Rtypes.h>
+#include <cmath>
+#include <limits>
 
 namespace o2::tpc
 {
@@ -44,8 +46,24 @@ struct LtrCalibData {
   std::vector<float> dEdx;             ///< dE/dx of each track
   float tp{0.f};                       ///< temperature over pressure ratio
 
+  static constexpr float MaxSideDiff = 0.05f; ///< maximum relative difference of the corrections of the A- and C-Side
+
+  /// relative difference of the corrections of both sides, 0 if one of them has no fit (correction 0)
+  float getSideDiff() const
+  {
+    if ((dvCorrectionA == 0.f) || (dvCorrectionC == 0.f)) {
+      return 0.f;
+    }
+    const float mean = 0.5f * std::abs(dvCorrectionA + dvCorrectionC);
+    return (mean > 0.f) ? std::abs(dvCorrectionA - dvCorrectionC) / mean : std::numeric_limits<float>::max();
+  }
+
   bool isValid() const
   {
+    // both sides measure the drift velocity of the same gas
+    if (getSideDiff() > MaxSideDiff) {
+      return false;
+    }
     return (std::abs(dvCorrectionA - 1.f) < 0.2) || (std::abs(dvCorrectionC - 1.f) < 0.2);
   }
 

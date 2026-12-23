@@ -95,6 +95,7 @@ class CalibLaserTracksDevice : public o2::framework::Task
       const auto nMatchC = mCalib.getMatchedPairsC();
       LOGP(warning, "laser track calibration does not have enough statistics: {} ({}) matched tracks in {} TFs on the A (C) < {} min TFs * {} min matches per side per TF ", nMatchA, nMatchC, nTFs, mMinNumberTFs, CalibLaserTracks::MinTrackPerSidePerTF);
     }
+    mInvalidReported = false;
     sendOutput(ec.outputs());
   }
 
@@ -112,6 +113,7 @@ class CalibLaserTracksDevice : public o2::framework::Task
   int mMinNumberTFs{100};        ///< minimum number of TFs required for good calibration
   bool mPublished{false};        ///< if calibration was already published
   bool mOnlyPublishOnEOS{false}; ///< if to only publish the calibration on EOS, not during running
+  bool mInvalidReported{false};  ///< if an invalid calibration was already reported
   bool mNormalize{true};         ///< normalize reference to have mean correction = 1
   bool mWriteDebug{false};       ///< Write debug output
 
@@ -126,7 +128,11 @@ class CalibLaserTracksDevice : public o2::framework::Task
     using clbUtils = o2::calibration::Utils;
     auto ltrCalib = mCalib.getCalibData();
     if (!ltrCalib.isValid()) {
-      LOGP(error, "Invalid Laser calibration (corrections: A-side={}, C-side={}, NTracks: A-side={} C-side={}), will NOT upload to CCDB", ltrCalib.dvCorrectionA, ltrCalib.dvCorrectionC, ltrCalib.nTracksA, ltrCalib.nTracksC);
+      if (mInvalidReported) { // the calibration is tried again for each TF, report only the first failure and the one at the end
+        return;
+      }
+      mInvalidReported = true;
+      LOGP(error, "Invalid Laser calibration (corrections: A-side={}, C-side={}, relative difference {:.3f}, maximum {}; NTracks: A-side={} C-side={}), will NOT upload to CCDB", ltrCalib.dvCorrectionA, ltrCalib.dvCorrectionC, ltrCalib.getSideDiff(), LtrCalibData::MaxSideDiff, ltrCalib.nTracksA, ltrCalib.nTracksC);
       return;
     }
 
