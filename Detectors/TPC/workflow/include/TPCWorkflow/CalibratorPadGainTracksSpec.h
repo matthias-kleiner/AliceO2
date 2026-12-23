@@ -79,12 +79,14 @@ class CalibratorPadGainTracksDevice : public Task
     o2::base::GRPGeomHelper::instance().checkUpdates(pc);
     const auto histomaps = pc.inputs().get<CalibPadGainTracksBase::DataTHistos*>("gainhistos");
     o2::base::TFIDInfoHelper::fillTFIDInfo(pc, mCalibrator->getCurrentTFInfo());
+    if (!mCalibrator->getCurrentTFInfo().discard) {
+      mRunNumber = mCalibrator->getCurrentTFInfo().runNumber; // also needed for the slots which are finished at the end of the run
+    }
     mCalibrator->process(*histomaps.get());
     const auto& infoVec = mCalibrator->getTFinterval();
     LOGP(detail, "Created {} objects for TF {} and time stamp {}", infoVec.size(), mCalibrator->getCurrentTFInfo().tfCounter, mCalibrator->getCurrentTFInfo().creation);
 
     if (mCalibrator->hasCalibrationData()) {
-      mRunNumber = mCalibrator->getCurrentTFInfo().runNumber;
       sendOutput(pc.outputs());
     }
   }

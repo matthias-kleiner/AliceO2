@@ -124,24 +124,27 @@ void CalibPadGainTracks::processTrack(o2::tpc::TrackTPC track, o2::gpu::GPUO2Int
           dedx = getdEdxOROC3(dEdx);
         }
       } else if (mDedxRegion == chamber) {
-        if (cru.isIROC() && dEdx.NHitsIROC > mMinClusters) {
-          dedx = getdEdxIROC(dEdx);
+        if (cru.isIROC()) {
+          if (dEdx.NHitsIROC > mMinClusters) {
+            dedx = getdEdxIROC(dEdx);
+          }
         } else {
           int count = 0;
+          float sum = 0;
           if (dEdx.NHitsOROC1 > mMinClusters) {
-            dedx += getdEdxOROC1(dEdx);
+            sum += getdEdxOROC1(dEdx);
             ++count;
           }
           if (dEdx.NHitsOROC2 > mMinClusters) {
-            dedx += getdEdxOROC2(dEdx);
+            sum += getdEdxOROC2(dEdx);
             ++count;
           }
           if (dEdx.NHitsOROC3 > mMinClusters) {
-            dedx += getdEdxOROC3(dEdx);
+            sum += getdEdxOROC3(dEdx);
             ++count;
           }
           if (count > 0) {
-            dedx /= count;
+            dedx = sum / count;
           }
         }
       } else if (mDedxRegion == sector) {
@@ -156,7 +159,10 @@ void CalibPadGainTracks::processTrack(o2::tpc::TrackTPC track, o2::gpu::GPUO2Int
         continue;
       }
 
-      const float fillVal = mDoNotNormCharge ? chargeNorm : chargeNorm / dedx;
+      float fillVal = mDoNotNormCharge ? chargeNorm : chargeNorm / dedx;
+      if (getLogTransformQ()) {
+        fillVal = std::log(1 + fillVal);
+      }
       int index = Mapper::GLOBALPADOFFSET[region] + Mapper::OFFSETCRUGLOBAL[rowIndex] + pad;
       if (cru.isOROC()) {
         index -= Mapper::getPadsInIROC();
@@ -169,7 +175,7 @@ void CalibPadGainTracks::processTrack(o2::tpc::TrackTPC track, o2::gpu::GPUO2Int
       const int indexBuffer = getdEdxBufferIndex(region);
 
       const bool isEdge = (flagsCl & ClusterNative::flagEdge) == ClusterNative::flagEdge;
-      const int isSectorCentre = std::abs(static_cast<int>(pad) - static_cast<int>(Mapper::PADSPERROW[region][rowIndex] / 2)); // do not use clusters at the centre of a sector for dE/dx calculation
+      const int isSectorCentre = std::abs(static_cast<int>(pad) - static_cast<int>(Mapper::PADSPERROW[region][Mapper::getLocalRowFromGlobalRow(rowIndex)] / 2)); // do not use clusters at the centre of a sector for dE/dx calculation
       const int nPadsSector = 1;
 
       if (!isEdge && (isSectorCentre > nPadsSector)) {
