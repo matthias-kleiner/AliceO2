@@ -223,11 +223,13 @@ class CalDetMergerPublisherSpec : public o2::framework::Task
       md[o2::base::NameConf::CCDBRunTag.data()] = std::to_string(mRunNumber);
       w.setMetaData(md);
 
-      LOGP(info, "Sending object {}/{} of size {} bytes, valid for {} : {}", w.getPath(), w.getFileName(), image->size(), w.getStartValidityTimestamp(), w.getEndValidityTimestamp());
+      LOGP(info, "{} object {}/{} of size {} bytes, valid for {} : {}", mSkipCCDB ? "Not sending" : "Sending", w.getPath(), w.getFileName(), image->size(), w.getStartValidityTimestamp(), w.getEndValidityTimestamp());
 
       o2::header::DataHeader::SubSpecificationType subSpec{(o2::header::DataHeader::SubSpecificationType)cycle.calDetMapType};
-      output.snapshot(Output{clbUtils::gDataOriginCDBPayload, "TPC_CALIB", subSpec}, *image.get());
-      output.snapshot(Output{clbUtils::gDataOriginCDBWrapper, "TPC_CALIB", subSpec}, w);
+      if (!mSkipCCDB) {
+        output.snapshot(Output{clbUtils::gDataOriginCDBPayload, "TPC_CALIB", subSpec}, *image.get());
+        output.snapshot(Output{clbUtils::gDataOriginCDBWrapper, "TPC_CALIB", subSpec}, w);
+      }
 
       // for pedestal calibration send to DCS if requested
       if (mSendToDCS && (cycle.calDetMapType == CDBType::CalPedestalNoise)) {
@@ -247,12 +249,14 @@ class CalDetMergerPublisherSpec : public o2::framework::Task
       md[o2::base::NameConf::CCDBRunTag.data()] = std::to_string(mRunNumber);
       w.setMetaData(md);
 
-      LOG(info) << "Sending object " << w.getPath() << "/" << w.getFileName() << " of size " << image->size()
+      LOG(info) << (mSkipCCDB ? "Not sending" : "Sending") << " object " << w.getPath() << "/" << w.getFileName() << " of size " << image->size()
                 << " bytes, valid for " << w.getStartValidityTimestamp() << " : " << w.getEndValidityTimestamp();
 
       o2::header::DataHeader::SubSpecificationType subSpec{(o2::header::DataHeader::SubSpecificationType)type};
-      output.snapshot(Output{clbUtils::gDataOriginCDBPayload, "TPC_CALIB", subSpec}, *image.get());
-      output.snapshot(Output{clbUtils::gDataOriginCDBWrapper, "TPC_CALIB", subSpec}, w);
+      if (!mSkipCCDB) {
+        output.snapshot(Output{clbUtils::gDataOriginCDBPayload, "TPC_CALIB", subSpec}, *image.get());
+        output.snapshot(Output{clbUtils::gDataOriginCDBWrapper, "TPC_CALIB", subSpec}, w);
+      }
     }
 
     dumpCalibData(cycle);
