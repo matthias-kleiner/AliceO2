@@ -17,10 +17,17 @@
 #include <TStopwatch.h>
 #include "MathUtils/CachingTF1.h"
 #include <TFile.h>
+#include <TNamed.h>
 #include "TPCBaseRecSim/CDBInterface.h"
 #include <fstream>
 #include "Framework/Logger.h"
 #include <filesystem>
+#include <memory>
+#include <string>
+#include <system_error>
+#include <vector>
+#include <unistd.h>
+#include <fmt/format.h>
 
 using namespace o2::tpc;
 using namespace o2::math_utils;
@@ -44,64 +51,95 @@ GEMAmplification::GEMAmplification(TRandom* rng)
   const float kappa = 1 / (sigmaOverMu * sigmaOverMu);
   boost::format polya("1/(TMath::Gamma(%1%)*%2%) * TMath::Power(x/%3%, %4%) * TMath::Exp(-x/%5%)");
 
-  const char* polyaFileName = "tpc_polya.root";
-  TFile* outfile;
-  auto cacheexists = std::filesystem::exists(polyaFileName);
-  if (cacheexists) {
-    LOG(info) << "TPC: GEM setup from existing cache";
-    outfile = TFile::Open(polyaFileName);
-  } else {
-    LOG(info) << "TPC: GEM setup - initialization from scratch";
-    outfile = TFile::Open(polyaFileName, "CREATE");
-  }
+  /// Definition of one polya distribution
+  struct PolyaDefinition {
+    std::string name;     ///< name in the cache file
+    std::string formula;  ///< formula with the parameters
+    double xMax;          ///< upper edge
+    int nPoints;          ///< number of points used for sampling
+    RandomRing<>* ring;   ///< ring to be filled
+    CachingTF1* function; ///< the distribution
+  };
+  std::vector<PolyaDefinition> distributions;
 
-  /// Set the polya distribution for the individual GEMs
+  /// The polya distributions for the individual GEMs
+  /// The large number of points dramatically alters the speed with which the filling is executed...
+  /// without this, the distribution makes discrete steps at every int
   for (int i = 0; i < 4; ++i) {
     float s = mGEMParam->AbsoluteGain[i] / kappa;
     polya % kappa % s % s % (kappa - 1) % s;
-    std::string name = polya.str();
-    o2::math_utils::CachingTF1* polyaDistribution = nullptr;
-    if (!cacheexists) {
-      polyaDistribution = new o2::math_utils::CachingTF1("polya", name.c_str(), 0, 10.f * mGEMParam->AbsoluteGain[i]);
-      /// this dramatically alters the speed with which the filling is executed...
-      /// without this, the distribution makes discrete steps at every int
-      polyaDistribution->SetNpx(100000);
-    } else {
-      polyaDistribution = (o2::math_utils::CachingTF1*)outfile->Get(TString::Format("func%d", i).Data());
-      // FIXME: verify that distribution corresponds to the parameters used here
-    }
-    mGain[i].initialize(*polyaDistribution, rng);
-
-    if (!cacheexists) {
-      outfile->WriteTObject(polyaDistribution, TString::Format("func%d", i).Data());
-    }
-    delete polyaDistribution;
+    distributions.push_back({fmt::format("func{}", i), polya.str(), 10.f * mGEMParam->AbsoluteGain[i], 100000, &mGain[i], nullptr});
   }
 
-  /// Set the polya distribution for the full stack
+  /// The polya distribution for the full stack
   const float gainStack = mGEMParam->TotalGainStack;
   const float kappaStack = mGEMParam->KappaStack;
   const float effStack = mGEMParam->EfficiencyStack;
   // Correct for electron losses occurring when changing kappa and the efficiency
   const float sStack = gainStack / (kappaStack * effStack);
   polya % kappaStack % sStack % sStack % (kappaStack - 1) % sStack;
-  std::string name = polya.str();
-  o2::math_utils::CachingTF1* polyaDistribution = nullptr;
-  if (!cacheexists) {
-    polyaDistribution = new o2::math_utils::CachingTF1("polya", name.c_str(), 0, 25.f * gainStack);
-    polyaDistribution->SetNpx(50000);
-  } else {
-    polyaDistribution = (o2::math_utils::CachingTF1*)outfile->Get("polyaStack");
-  }
-  mGainFullStack.initialize(*polyaDistribution, rng);
+  distributions.push_back({"polyaStack", polya.str(), 25.f * gainStack, 50000, &mGainFullStack, nullptr});
 
-  if (!cacheexists) {
-    outfile->WriteTObject(polyaDistribution, "polyaStack");
+  // the cache is only valid for the parameters it was made with, they are stored next to the distributions
+  const char* polyaFileName = "tpc_polya.root";
+  const char* definitionName = "definition";
+  std::string definition;
+  for (const auto& dist : distributions) {
+    definition += fmt::format("{}: {}, xMax {}, points {}\n", dist.name, dist.formula, dist.xMax, dist.nPoints);
   }
-  delete polyaDistribution;
 
-  if (outfile) {
-    outfile->Close();
+  bool useCache = false;
+  std::unique_ptr<TFile> cacheFile;
+  if (std::filesystem::exists(polyaFileName)) {
+    cacheFile.reset(TFile::Open(polyaFileName));
+    if (cacheFile && !cacheFile->IsZombie()) {
+      std::unique_ptr<TNamed> cachedDefinition(cacheFile->Get<TNamed>(definitionName));
+      useCache = cachedDefinition && definition == cachedDefinition->GetTitle();
+    }
+    for (auto& dist : distributions) {
+      if (useCache) {
+        dist.function = cacheFile->Get<CachingTF1>(dist.name.data());
+        useCache = dist.function != nullptr;
+      }
+    }
+    if (!useCache) {
+      LOG(info) << "TPC: GEM setup - the existing cache was made with other parameters or is not complete, it is replaced";
+    }
+  }
+  LOG(info) << "TPC: GEM setup " << (useCache ? "from existing cache" : "- initialization from scratch");
+
+  for (auto& dist : distributions) {
+    if (!useCache) {
+      delete dist.function;
+      dist.function = new CachingTF1("polya", dist.formula.data(), 0, dist.xMax);
+      dist.function->SetNpx(dist.nPoints);
+    }
+    dist.ring->initialize(*dist.function, rng);
+  }
+
+  if (!useCache) {
+    // several processes can do this at the same time: write to an own file and move it, so that nobody reads an incomplete one
+    const std::string tmpFileName = fmt::format("tpc_polya_{}.root", getpid());
+    std::unique_ptr<TFile> outfile(TFile::Open(tmpFileName.data(), "RECREATE"));
+    if (outfile && !outfile->IsZombie()) {
+      for (const auto& dist : distributions) {
+        outfile->WriteTObject(dist.function, dist.name.data());
+      }
+      const TNamed definitionObject(definitionName, definition.data());
+      outfile->WriteTObject(&definitionObject, definitionName);
+      outfile->Close();
+      std::error_code error;
+      std::filesystem::rename(tmpFileName, polyaFileName, error);
+      if (error) {
+        LOG(warning) << "TPC: could not write the GEM setup cache " << polyaFileName << ": " << error.message();
+      }
+    } else {
+      LOG(warning) << "TPC: could not create the GEM setup cache " << tmpFileName;
+    }
+  }
+
+  for (auto& dist : distributions) {
+    delete dist.function;
   }
   watch.Stop();
   LOG(info) << "TPC: GEM setup (polya) took " << watch.CpuTime();

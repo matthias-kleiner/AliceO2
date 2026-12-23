@@ -22,6 +22,11 @@
 #include "TPCBase/ParameterGEM.h"
 #include "TPCBaseRecSim/CDBInterface.h"
 
+#include "CommonUtils/ConfigurableParam.h"
+#include <fmt/format.h>
+
+#include <memory>
+#include "TRandom3.h"
 #include "TH1D.h"
 #include "TF1.h"
 
@@ -172,6 +177,35 @@ BOOST_AUTO_TEST_CASE(GEMamplification_losses_test)
   BOOST_CHECK_CLOSE(gaus.GetParameter(2), std::sqrt(100.f * 0.6 * (1 - 0.6)), 1.5);
   /// -# case the probability is explicitly handled for each electron
   BOOST_CHECK_CLOSE(hTest2.GetMean(), 2, 0.5);
+}
+
+/// \brief Test of the cache of the gain distributions
+/// A cache file which was made with other parameters must not be used
+BOOST_AUTO_TEST_CASE(GEMamplification_cache_test)
+{
+  auto& cdb = CDBInterface::instance();
+  cdb.setUseDefaults();
+  auto meanGain = []() {
+    TRandom3 rng(1);
+    auto gem = std::make_unique<GEMAmplification>(&rng);
+    const int nEle = 400000;
+    double sum = 0;
+    for (int i = 0; i < nEle; ++i) {
+      sum += gem->getEffectiveStackAmplification(1);
+    }
+    return sum / nEle;
+  };
+
+  const float gain = ParameterGEM::Instance().TotalGainStack;
+  const double reference = meanGain();  // makes the cache file, if it does not exist
+  BOOST_CHECK(meanGain() == reference); // from the cache file
+  BOOST_CHECK_CLOSE(reference, gain, 2.);
+
+  o2::conf::ConfigurableParam::updateFromString(fmt::format("TPCGEMParam.TotalGainStack={}", gain / 2));
+  BOOST_CHECK_CLOSE(meanGain(), gain / 2, 2.);
+
+  o2::conf::ConfigurableParam::updateFromString(fmt::format("TPCGEMParam.TotalGainStack={}", gain));
+  BOOST_CHECK(meanGain() == reference);
 }
 } // namespace tpc
 } // namespace o2
