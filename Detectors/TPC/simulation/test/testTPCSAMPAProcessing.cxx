@@ -61,6 +61,41 @@ BOOST_AUTO_TEST_CASE(SAMPA_saturation_test)
   }
 }
 
+/// \brief Test of the comparison of the pedestals added to the signal with the ones subtracted in the CRU
+BOOST_AUTO_TEST_CASE(SAMPA_pedestalShift_test)
+{
+  CalPad pedestals("Pedestals");
+  CalPad pedestalsCRU("Pedestals");
+  for (size_t iROC = 0; iROC < pedestals.getData().size(); ++iROC) {
+    auto& roc = pedestals.getCalArray(iROC).getData();
+    auto& rocCRU = pedestalsCRU.getCalArray(iROC).getData();
+    for (size_t iPad = 0; iPad < roc.size(); ++iPad) {
+      roc[iPad] = 77.25f;
+      rocCRU[iPad] = 77.f;
+      if (iPad % 10 == 0) {
+        roc[iPad] = 0.f; // some pads without a pedestal are normal
+      } else if (iPad % 10 == 1) {
+        rocCRU[iPad] = 1023.f; // masked in the CRU
+      }
+    }
+  }
+  // sector 3: IROC without data, sector 5: OROC added twice
+  auto& iroc = pedestals.getCalArray(3).getData();
+  std::fill(iroc.begin(), iroc.end(), 0.f);
+  for (auto& val : pedestals.getCalArray(5 + 36).getData()) {
+    val *= 2;
+  }
+
+  for (int sector = 0; sector < 36; ++sector) {
+    for (int stack = 0; stack < GEMSTACKSPERSECTOR; ++stack) {
+      const float shift = SAMPAProcessing::getPedestalShift(pedestals, pedestalsCRU, sector, static_cast<GEMstack>(stack));
+      const float expected = (sector == 3 && stack == IROCgem) ? 77.f : (sector == 5 && stack != IROCgem) ? 77.5f
+                                                                                                          : 0.25f;
+      BOOST_CHECK_CLOSE(shift, expected, 1E-3);
+    }
+  }
+}
+
 // On non-x86_64 architectures, the vectorization code doesn't work and triggers
 // an assertion error in Vc at runtime.
 #ifdef __x86_64__

@@ -58,6 +58,20 @@ class SAMPAProcessing
   /// Update the OCDB parameters cached in the class. To be called once per event
   void updateParameters(float vdrift = 0);
 
+  /// Median distance between the pedestals added to the signal and the ones subtracted in the CRU, for the pads of one GEM stack.
+  /// It is the shift of the signals in the digits: below 1 ADC for good objects, about the pedestal itself if the object is empty.
+  /// Pads which are masked in the CRU are not used
+  /// \param pedestals Pedestals added to the signal
+  /// \param pedestalsCRU Pedestals subtracted in the CRU
+  /// \param sector Sector number
+  /// \param stack GEM stack in the sector
+  /// \return Median distance in ADC, 0 if all pads are masked
+  static float getPedestalShift(const CalPad& pedestals, const CalPad& pedestalsCRU, const int sector, const GEMstack stack);
+
+  /// Stop if the pedestals of a sector do not fit to the ones subtracted in the CRU, e.g. because the object in the CCDB is empty or lacks sectors
+  /// \param sector Sector number
+  void checkPedestals(const int sector) const;
+
   /// Conversion from a given number of electrons into ADC value without taking into account saturation (vectorized)
   /// \param nElectrons Number of electrons in time bin
   /// \return ADC value

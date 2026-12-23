@@ -15,11 +15,16 @@
 
 #include "TPCSimulation/SAMPAProcessing.h"
 #include "TPCBaseRecSim/CDBInterface.h"
+#include "TPCBaseRecSim/CDBTypes.h"
+#include "TPCBase/Mapper.h"
 
+#include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <vector>
 #include "Framework/Logger.h"
 
 using namespace o2::tpc;
@@ -40,6 +45,46 @@ void SAMPAProcessing::updateParameters(float vdrift)
   mNoiseMap = &(cdb.getNoise());
   mZeroSuppression = &(cdb.getZeroSuppressionThreshold());
   mVDrift = vdrift > 0 ? vdrift : mGasParam->DriftV;
+}
+
+float SAMPAProcessing::getPedestalShift(const CalPad& pedestals, const CalPad& pedestalsCRU, const int sector, const GEMstack stack)
+{
+  constexpr float MaskedPedestal = 1000.f; // bad pads have a pedestal of 1023 in the CRU
+  const auto& mapper = Mapper::instance();
+  std::vector<float> shift;
+  shift.reserve(Mapper::getNumberOfPads(stack));
+  for (int pad = 0; pad < Mapper::getPadsInSector(); ++pad) {
+    if (CRU(mapper.getCRU(Sector(sector), pad)).gemStack() != stack) {
+      continue;
+    }
+    const float pedestalCRU = pedestalsCRU.getValue(sector, pad);
+    if (pedestalCRU < MaskedPedestal) {
+      shift.emplace_back(std::abs(pedestals.getValue(sector, pad) - pedestalCRU));
+    }
+  }
+  if (shift.empty()) {
+    return 0.f;
+  }
+  const auto median = shift.begin() + shift.size() / 2;
+  std::nth_element(shift.begin(), median, shift.end());
+  return *median;
+}
+
+void SAMPAProcessing::checkPedestals(const int sector) const
+{
+  // the other modes do not subtract the pedestals
+  const auto mode = mEleParam->DigiMode;
+  if (mode == DigitzationMode::FullMode || mode == DigitzationMode::NoSaturation || mode == DigitzationMode::PropagateADC) {
+    return;
+  }
+  constexpr float MaxShift = 20.f; // good objects: < 1 ADC, empty or doubled ones: > 70 ADC
+  for (int stack = 0; stack < GEMSTACKSPERSECTOR; ++stack) {
+    const float shift = getPedestalShift(*mPedestalMap, *mPedestalMapCRU, sector, static_cast<GEMstack>(stack));
+    if (!(shift < MaxShift)) {
+      LOGP(fatal, "Pedestals of sector {}, GEM stack {} differ by {:.1f} ADC from the ones subtracted in the CRU, all signals would be shifted. Check the object {} for the time stamp of this simulation",
+           sector, stack, shift, CDBTypeMap.at(CDBType::CalPedestalNoise));
+    }
+  }
 }
 
 void SAMPAProcessing::getShapedSignal(float ADCsignal, float driftTime, std::vector<float>& signalArray) const

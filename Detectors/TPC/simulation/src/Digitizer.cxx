@@ -132,6 +132,9 @@ void Digitizer::init()
   // the calibration update may reload FEE parameters from file, so SAMPAProcessing picks up its pointers afterwards
   mDigitContainer.updateCalibrations();
   sampaProcessing.updateParameters(mVDrift);
+  if (mSector >= 0) {
+    sampaProcessing.checkPedestals(mSector);
+  }
 }
 
 void Digitizer::process(const std::vector<o2::tpc::HitGroup>& hits,
