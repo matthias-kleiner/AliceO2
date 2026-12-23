@@ -101,7 +101,7 @@ class TPCDigitDumpDevice : public o2::framework::Task
             pedestal = &pedestalNoise->at("Pedestals");
           }
           if (pedestal) {
-            mDigitDump.setPedestals(pedestal);
+            mDigitDump.setPedestals(new CalPad(*pedestal)); // takes the ownership, but the object belongs to the map of the CCDB manager
           } else {
             LOGP(error, "could not load pedestals from {}", pedestalFile);
           }
