@@ -203,6 +203,12 @@ void DigitDump::checkDuplicates(bool removeDuplicates)
 
     size_t nDuplicates = 0;
     if (removeDuplicates) {
+      // the duplicates must not count for the occupancy, which is used to find the CE
+      for (size_t i = 1; i < digits.size(); ++i) {
+        if (const size_t bin = digits[i].getTimeStamp() - mFirstTimeBin; isEqual(digits[i - 1], digits[i]) && bin < mTimeBinOccupancy.size() && mTimeBinOccupancy[bin] > 0) {
+          --mTimeBinOccupancy[bin];
+        }
+      }
       const auto last = std::unique(digits.begin(), digits.end(), isEqual);
       nDuplicates = std::distance(last, digits.end());
       digits.erase(last, digits.end());
