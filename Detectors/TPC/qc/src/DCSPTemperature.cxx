@@ -104,6 +104,10 @@ void DCSPTemperature::processData(const std::vector<std::unique_ptr<o2::tpc::dcs
     grM->Add(gr);
   }
 
+  // remove the pads and graphs of the previous update, otherwise the new pads cover the graphs
+  for (auto canvas : mCanVec) {
+    canvas->Clear();
+  }
   mCanVec.at(0)->Divide(2, 3);
 
   grStatsAMean->SetTitle("Temperature mean (A-side);;T (K)");
@@ -169,6 +173,7 @@ void DCSPTemperature::processData(const std::vector<std::unique_ptr<o2::tpc::dcs
 
   /// associate the graphs with the canvases
   grM->SetBit(TObject::kCanDelete);
+  legend->SetBit(TObject::kCanDelete);
   grStatsAMean->SetBit(TObject::kCanDelete);
   grStatsAGradX->SetBit(TObject::kCanDelete);
   grStatsAGradY->SetBit(TObject::kCanDelete);
