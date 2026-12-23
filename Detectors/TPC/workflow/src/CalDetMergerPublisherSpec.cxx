@@ -15,6 +15,8 @@
 /// @author David Silvermyr
 
 #include <bitset>
+#include <map>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 #include <string>
@@ -54,7 +56,7 @@ class CalDetMergerPublisherSpec : public o2::framework::Task
   using CcdbObjectInfo = o2::ccdb::CcdbObjectInfo;
 
  public:
-  CalDetMergerPublisherSpec(uint32_t lanes, bool skipCCDB, bool sendToDCS, bool dumpAfterComplete = false) : mLanesToExpect(lanes), mCalibInfos(lanes), mSkipCCDB(skipCCDB), mSendToDCS(sendToDCS), mPublishAfterComplete(dumpAfterComplete) {}
+  CalDetMergerPublisherSpec(uint32_t lanes, bool skipCCDB, bool sendToDCS, bool dumpAfterComplete = false) : mLanesToExpect(lanes), mSkipCCDB(skipCCDB), mSendToDCS(sendToDCS), mPublishAfterComplete(dumpAfterComplete) {}
 
   void init(o2::framework::InitContext& ic) final
   {
@@ -78,59 +80,50 @@ class CalDetMergerPublisherSpec : public o2::framework::Task
       const auto subSpec = dh->subSpecification;
       const int lane = subSpec >> 4;
       const int calibType = subSpec & 0xf;
-      mCalibInfos[lane] = calibInfo;
+
+      LOGP(info, "getting slot {}, subspec {:#8x}, lane {}, type {} ({}), firstTF {}, cycle {}", isl, subSpec, lane, calibType, type, calibInfo.tfIDInfo.tfCounter, calibInfo.publishCycle);
+
+      // the lanes are not synchronized, a fast one can send its next cycle before a slow one has sent the present one
+      auto& cycle = mCycles.try_emplace(calibInfo.publishCycle, mLanesToExpect).first->second;
+      if (cycle.receivedLanes.test(lane)) {
+        LOGP(warning, "lane {} received multiple times for cycle {}, ignoring it", lane, calibInfo.publishCycle);
+        continue;
+      }
+      cycle.receivedLanes.set(lane);
+      cycle.calibInfos[lane] = calibInfo;
 
       // const auto& path = wrp->getPath();
       TMemFile f("file", (char*)&pld[0], pld.size(), "READ");
       if (!f.IsZombie()) {
-        auto calDetMap = f.Get<CalDetMap>("data");
+        const std::unique_ptr<CalDetMap> calDetMap(f.Get<CalDetMap>("data"));
         if (calDetMap) {
-          if (mMergedCalDetsMap.size() == 0) {
-            mCalDetMapType = CDBType(type);
-            for (auto& [key, obj] : *calDetMap) {
-              mMergedCalDetsMap[key] = obj;
-            }
+          if (cycle.calDetsMap.empty()) {
+            cycle.calDetMapType = CDBType(type);
+            cycle.calDetsMap = std::move(*calDetMap);
           } else {
-            if (int(mCalDetMapType) != type) {
-              LOGP(fatal, "received CalDetMap of different type for merging, previous: {}, present{}", CDBTypeMap.at(mCalDetMapType), CDBTypeMap.at(CDBType(type)));
+            if (int(cycle.calDetMapType) != type) {
+              LOGP(fatal, "received CalDetMap of different type for merging, previous: {}, present{}", CDBTypeMap.at(cycle.calDetMapType), CDBTypeMap.at(CDBType(type)));
             }
             for (auto& [key, obj] : *calDetMap) {
-              mMergedCalDetsMap[key] += obj;
+              cycle.calDetsMap[key] += obj;
             }
           }
         }
 
-        auto calDet = f.Get<o2::tpc::CalDet<float>>("data");
+        const std::unique_ptr<dataType> calDet(f.Get<dataType>("data"));
         if (calDet) {
-          if (mMergedCalDets.find(type) == mMergedCalDets.end()) {
-            mMergedCalDets[type] = *calDet;
+          if (cycle.calDets.find(type) == cycle.calDets.end()) {
+            cycle.calDets[type] = *calDet;
           } else {
-            mMergedCalDets[type] += *calDet;
+            cycle.calDets[type] += *calDet;
           }
         }
       }
       f.Close();
-
-      LOGP(info, "getting slot {}, subspec {:#8x}, lane {}, type {} ({}), firstTF {}, cycle {}", isl, subSpec, lane, calibType, type, calibInfo.tfIDInfo.tfCounter, calibInfo.publishCycle);
-      // if (mReceivedLanes.test(lane)) {
-      // LOGP(warning, "lane {} received multiple times", lane);
-      // }
-      mReceivedLanes.set(lane);
     }
 
-    if (mReceivedLanes.count() == mLanesToExpect) {
-      LOGP(info, "data of all lanes received");
-      if (mPublishAfterComplete) {
-        LOGP(info, "publishing after all data was received");
-        sendOutput(pc.outputs());
-
-        // reset calibration objects
-        mMergedCalDetsMap.clear();
-        for (auto& [type, object] : mMergedCalDets) {
-          object = 0;
-        }
-      }
-      mReceivedLanes.reset();
+    if (mPublishAfterComplete) {
+      publishCompleteCycles(pc.outputs());
     }
   }
 
@@ -138,10 +131,9 @@ class CalDetMergerPublisherSpec : public o2::framework::Task
   {
     LOGP(info, "endOfStream");
 
-    if (mReceivedLanes.count() == mLanesToExpect) {
-      sendOutput(ec.outputs());
-    } else {
-      LOGP(info, "Received lanes {} does not match expected lanes {}, object already sent", mReceivedLanes.count(), mLanesToExpect);
+    publishCompleteCycles(ec.outputs());
+    for (const auto& [publishCycle, cycle] : mCycles) {
+      LOGP(warning, "Received lanes {} of cycle {} does not match expected lanes {}, object not sent", cycle.receivedLanes.count(), publishCycle, mLanesToExpect);
     }
     ec.services().get<ControlService>().readyToQuit(QuitRequest::Me);
   }
@@ -149,41 +141,81 @@ class CalDetMergerPublisherSpec : public o2::framework::Task
  private:
   using dataType = o2::tpc::CalDet<float>;
   using CalDetMap = std::unordered_map<std::string, dataType>;
-  std::bitset<128> mReceivedLanes;                  ///< counter for received lanes
-  std::unordered_map<int, dataType> mMergedCalDets; ///< calibration data to merge
-  std::vector<CalibRawPartInfo> mCalibInfos;        ///< calibration info of all partially sent data sets
-  CalDetMap mMergedCalDetsMap;                      ///< calibration data to merge; Map
-  CDBType mCalDetMapType;                           ///< calibration type of CalDetMap object
-  uint64_t mRunNumber{0};                           ///< processed run number
-  uint32_t mLanesToExpect{0};                       ///< number of expected lanes sending data
-  uint32_t mDCSSpecOffset{32768};                   ///< offset for DCS specs
-  bool mForceQuit{false};                           ///< for quit after processing finished
-  bool mDirectFileDump{false};                      ///< directly dump the calibration data to file
-  bool mPublishAfterComplete{false};                ///< dump calibration directly after data from all lanes received
-  bool mSkipCCDB{false};                            ///< skip sending of calibration data
-  bool mSendToDCS{false};                           ///< skip sending of calibration data
-  bool mCheckCalibInfos{false};                     ///< check calib infos
+
+  /// data of all lanes for one publishing cycle
+  struct Cycle {
+    Cycle(uint32_t lanes) : calibInfos(lanes) {}
+    std::bitset<128> receivedLanes;            ///< counter for received lanes
+    std::unordered_map<int, dataType> calDets; ///< calibration data to merge
+    std::vector<CalibRawPartInfo> calibInfos;  ///< calibration info of all partially sent data sets
+    CalDetMap calDetsMap;                      ///< calibration data to merge; Map
+    CDBType calDetMapType{};                   ///< calibration type of CalDetMap object
+  };
+
+  std::map<uint32_t, Cycle> mCycles; ///< cycles which were not published yet
+  uint64_t mRunNumber{0};            ///< processed run number
+  uint32_t mLanesToExpect{0};        ///< number of expected lanes sending data
+  uint32_t mDCSSpecOffset{32768};    ///< offset for DCS specs
+  bool mForceQuit{false};            ///< for quit after processing finished
+  bool mDirectFileDump{false};       ///< directly dump the calibration data to file
+  bool mPublishAfterComplete{false}; ///< dump calibration directly after data from all lanes received
+  bool mSkipCCDB{false};             ///< skip sending of calibration data
+  bool mSendToDCS{false};            ///< skip sending of calibration data
+  bool mCheckCalibInfos{false};      ///< check calib infos
 
   //____________________________________________________________________________
-  void sendOutput(DataAllocator& output)
+  /// publish the cycles for which the data of all lanes were received and remove them
+  void publishCompleteCycles(DataAllocator& output)
   {
+    for (auto it = mCycles.begin(); it != mCycles.end();) {
+      if (it->second.receivedLanes.count() != mLanesToExpect) {
+        ++it;
+        continue;
+      }
+      LOGP(info, "data of all lanes received for cycle {}, publishing", it->first);
+      sendOutput(output, it->second);
+      it = mCycles.erase(it);
+    }
+  }
+
+  //____________________________________________________________________________
+  /// check if any pad has a value
+  static bool hasData(const Cycle& cycle)
+  {
+    auto isFilled = [](const dataType& calDet) {
+      return std::any_of(calDet.getData().begin(), calDet.getData().end(), [](const auto& calArray) {
+        return std::any_of(calArray.getData().begin(), calArray.getData().end(), [](const float val) { return val != 0.f; });
+      });
+    };
+    return std::any_of(cycle.calDetsMap.begin(), cycle.calDetsMap.end(), [&](const auto& entry) { return isFilled(entry.second); }) ||
+           std::any_of(cycle.calDets.begin(), cycle.calDets.end(), [&](const auto& entry) { return isFilled(entry.second); });
+  }
+
+  //____________________________________________________________________________
+  void sendOutput(DataAllocator& output, Cycle& cycle)
+  {
+    if (!hasData(cycle)) {
+      LOGP(warning, "No data received for any pad, the calibration object is not sent");
+      return;
+    }
+
     if (mCheckCalibInfos) {
-      if (std::adjacent_find(mCalibInfos.begin(), mCalibInfos.end(), std::not_equal_to<>()) != mCalibInfos.end()) {
+      if (std::adjacent_find(cycle.calibInfos.begin(), cycle.calibInfos.end(), std::not_equal_to<>()) != cycle.calibInfos.end()) {
         LOGP(warning, "Different calib info found");
       }
     }
 
     // perhaps should be changed to time of the run
-    const long timeStart = mCalibInfos[0].tfIDInfo.creation + mCalibInfos[0].publishCycle;
+    const long timeStart = cycle.calibInfos[0].tfIDInfo.creation + cycle.calibInfos[0].publishCycle;
     const long timeEnd = o2::ccdb::CcdbObjectInfo::INFINITE_TIMESTAMP;
 
     std::map<std::string, std::string> md;
 
-    if (mMergedCalDetsMap.size() > 0) {
+    if (cycle.calDetsMap.size() > 0) {
       o2::ccdb::CcdbObjectInfo w;
-      auto image = o2::ccdb::CcdbApi::createObjectImage(&mMergedCalDetsMap, &w);
+      auto image = o2::ccdb::CcdbApi::createObjectImage(&cycle.calDetsMap, &w);
 
-      w.setPath(CDBTypeMap.at(mCalDetMapType));
+      w.setPath(CDBTypeMap.at(cycle.calDetMapType));
       w.setStartValidityTimestamp(timeStart);
       w.setEndValidityTimestamp(timeEnd);
 
@@ -193,17 +225,17 @@ class CalDetMergerPublisherSpec : public o2::framework::Task
 
       LOGP(info, "Sending object {}/{} of size {} bytes, valid for {} : {}", w.getPath(), w.getFileName(), image->size(), w.getStartValidityTimestamp(), w.getEndValidityTimestamp());
 
-      o2::header::DataHeader::SubSpecificationType subSpec{(o2::header::DataHeader::SubSpecificationType)mCalDetMapType};
+      o2::header::DataHeader::SubSpecificationType subSpec{(o2::header::DataHeader::SubSpecificationType)cycle.calDetMapType};
       output.snapshot(Output{clbUtils::gDataOriginCDBPayload, "TPC_CALIB", subSpec}, *image.get());
       output.snapshot(Output{clbUtils::gDataOriginCDBWrapper, "TPC_CALIB", subSpec}, w);
 
       // for pedestal calibration send to DCS if requested
-      if (mSendToDCS && (mCalDetMapType == CDBType::CalPedestalNoise)) {
-        sendPedestalNoiseToDCS(output);
+      if (mSendToDCS && (cycle.calDetMapType == CDBType::CalPedestalNoise)) {
+        sendPedestalNoiseToDCS(output, cycle);
       }
     }
 
-    for (auto& [type, object] : mMergedCalDets) {
+    for (auto& [type, object] : cycle.calDets) {
       o2::ccdb::CcdbObjectInfo w;
       auto image = o2::ccdb::CcdbApi::createObjectImage(&object, &w);
 
@@ -223,34 +255,34 @@ class CalDetMergerPublisherSpec : public o2::framework::Task
       output.snapshot(Output{clbUtils::gDataOriginCDBWrapper, "TPC_CALIB", subSpec}, w);
     }
 
-    dumpCalibData();
+    dumpCalibData(cycle);
   }
 
   //____________________________________________________________________________
-  void dumpCalibData()
+  void dumpCalibData(Cycle& cycle)
   {
     if (mDirectFileDump) {
       LOGP(info, "Dumping output to file");
       std::string fileName = "merged_CalDet.root";
-      if (mMergedCalDetsMap.size()) {
-        const auto& cdbType = CDBTypeMap.at(mCalDetMapType);
+      if (cycle.calDetsMap.size()) {
+        const auto& cdbType = CDBTypeMap.at(cycle.calDetMapType);
         const auto name = cdbType.substr(cdbType.rfind("/") + 1);
-        fileName = fmt::format("merged_{}_{}_{}.root", name, mCalibInfos[0].tfIDInfo.tfCounter, mCalibInfos[0].publishCycle);
+        fileName = fmt::format("merged_{}_{}_{}.root", name, cycle.calibInfos[0].tfIDInfo.tfCounter, cycle.calibInfos[0].publishCycle);
       }
       TFile f(fileName.data(), "recreate");
-      for (auto& [key, object] : mMergedCalDetsMap) {
+      for (auto& [key, object] : cycle.calDetsMap) {
         f.WriteObject(&object, object.getName().data());
       }
-      for (auto& [type, object] : mMergedCalDets) {
+      for (auto& [type, object] : cycle.calDets) {
         f.WriteObject(&object, object.getName().data());
       }
     }
   }
 
-  void sendPedestalNoiseToDCS(DataAllocator& output)
+  void sendPedestalNoiseToDCS(DataAllocator& output, const Cycle& cycle)
   {
-    auto sendObject = [this, &output](const CalPad& data, const std::string& path, const std::string& fileNameBase = "") {
-      const long timeStart = mCalibInfos[0].tfIDInfo.creation + mCalibInfos[0].publishCycle;
+    auto sendObject = [this, &output, &cycle](const CalPad& data, const std::string& path, const std::string& fileNameBase = "") {
+      const long timeStart = cycle.calibInfos[0].tfIDInfo.creation + cycle.calibInfos[0].publishCycle;
       const long timeEnd = o2::ccdb::CcdbObjectInfo::INFINITE_TIMESTAMP;
 
       const auto dataMap = cru_calib_helpers::getDataMap(data);
@@ -274,13 +306,13 @@ class CalDetMergerPublisherSpec : public o2::framework::Task
 
       LOGP(info, "Sending object to DCS DB {}/{} of size {} ({}) bytes, valid for {} : {}", w.getPath(), w.getFileName(), dataVec.size(), dataStr.str().size(), w.getStartValidityTimestamp(), w.getEndValidityTimestamp());
 
-      o2::header::DataHeader::SubSpecificationType subSpec{(o2::header::DataHeader::SubSpecificationType)mCalDetMapType + mDCSSpecOffset};
+      o2::header::DataHeader::SubSpecificationType subSpec{(o2::header::DataHeader::SubSpecificationType)cycle.calDetMapType + mDCSSpecOffset};
       output.snapshot(Output{clbUtils::gDataOriginCDBPayload, "TPC_CALIB_DCS", subSpec}, dataVec);
       output.snapshot(Output{clbUtils::gDataOriginCDBWrapper, "TPC_CALIB_DCS", subSpec}, w);
     };
 
-    const auto& pedestals = mMergedCalDetsMap.at("Pedestals");
-    const auto& noise = mMergedCalDetsMap.at("Noise");
+    const auto& pedestals = cycle.calDetsMap.at("Pedestals");
+    const auto& noise = cycle.calDetsMap.at("Noise");
 
     bool first = true;
     for (auto threshold : {2.5f, 3.f, 3.5f}) {

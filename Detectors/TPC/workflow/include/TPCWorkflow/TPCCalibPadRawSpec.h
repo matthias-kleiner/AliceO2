@@ -121,23 +121,25 @@ class TPCCalibPedestalDevice : public o2::framework::Task
     }
 
     mCalibration.incrementNEvents();
+    mCalibSent = false; // new data since the last publishing
     const auto nTFs = mCalibration.getNumberOfProcessedEvents();
     LOGP(info, "Number of processed TFs: {} ({})", nTFs, mMaxEvents);
 
     if ((mPublishAfter && (nTFs % mPublishAfter) == 0)) {
       LOGP(info, "Publishing after {} TFs", nTFs);
       sendOutput(pc.outputs());
-      mCalibSent = false;
       if (mResetAfterPublish) {
         mCalibration.resetData();
         mCalibInfo.tfIDInfo.tfCounter = -1U;
       }
     }
 
-    if (mMaxEvents && (nTFs >= mMaxEvents) && !mCalibSent) {
+    if (mMaxEvents && (nTFs >= mMaxEvents)) {
       LOGP(info, "Maximm number of TFs reached ({}), no more processing will be done", mMaxEvents);
       mReadyToQuit = true;
-      sendOutput(pc.outputs());
+      if (!mCalibSent) { // not if this TF also completed a publishing interval
+        sendOutput(pc.outputs());
+      }
       if (mForceQuit) {
         pc.services().get<ControlService>().endOfStream();
         pc.services().get<ControlService>().readyToQuit(QuitRequest::All);
@@ -261,7 +263,7 @@ DataProcessorSpec getTPCCalibPadRawSpec(const std::string inputSpec, uint32_t il
       {"sync-offset-reference", VariantType::UInt32, 144u, {"Reference BCs used for the global sync offset in the CRUs"}},
       {"decoder-type", VariantType::UInt32, 1u, {"Decoder to use: 0 - TPC, 1 - GPU"}},
     } // end Options
-  };  // end DataProcessorSpec
+  }; // end DataProcessorSpec
 }
 
 } // namespace o2::tpc
