@@ -97,6 +97,31 @@ BOOST_AUTO_TEST_CASE(SAMPA_Gamma4_test)
 }
 #endif
 
+/// \brief Test of the digitization modes with zero suppression
+/// the pedestal has to be added before it is subtracted, otherwise signals below the pedestal are lost
+BOOST_AUTO_TEST_CASE(SAMPA_ZeroSuppression_test)
+{
+  auto& cdb = CDBInterface::instance();
+  cdb.setUseDefaults();
+  SAMPAProcessing& sampa = SAMPAProcessing::instance();
+  const int sector = 0;
+  const int pad = 1000;
+  const float signal = 50.f;
+  const float commonMode = 10.f;
+  float pedestal = 0;
+  float noise = 0;
+
+  const float adcZS = sampa.makeSignal<DigitzationMode::ZeroSuppression>(signal, sector, pad, commonMode, pedestal, noise);
+  BOOST_CHECK_SMALL(adcZS - (signal - commonMode + noise + pedestal - sampa.getPedestalCRU(sector, pad)), 1E-3f);
+
+  const float adcZSCMCorr = sampa.makeSignal<DigitzationMode::ZeroSuppressionCMCorr>(signal, sector, pad, commonMode, pedestal, noise);
+  BOOST_CHECK_SMALL(adcZSCMCorr - (signal + noise + pedestal - sampa.getPedestalCRU(sector, pad)), 1E-3f);
+
+  // without signal the noise is suppressed
+  const float adcEmpty = sampa.makeSignal<DigitzationMode::ZeroSuppression>(0.f, sector, pad, commonMode, pedestal, noise);
+  BOOST_CHECK(adcEmpty == 0.f);
+}
+
 /// \brief Test of the conversion functions
 BOOST_AUTO_TEST_CASE(SAMPA_Conversion_test)
 {
