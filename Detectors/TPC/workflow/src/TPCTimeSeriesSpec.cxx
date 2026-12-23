@@ -2029,6 +2029,8 @@ class TPCTimeSeries : public Task
     std::unordered_map<int, int> nContributors_ITSTPC; // ITS-TPC (and ITS-TPC-TRD, ITS-TPC-TOF, ITS-TPC-TRD-TOF): vertex ID -> n contributors
     std::unordered_map<int, int> nContributors_TRD;    // ITS-TPC-TRD (and ITS-TPC-TRD-TOF): vertex ID -> n TRD-matched PV contributors
 
+    std::unordered_map<int, int> nContributors_TRDTOF; // ITS-TPC-TRD, ITS-TPC-TOF, ITS-TPC-TRD-TOF: vertex ID -> n contributors matched to TRD or TOF
+
     // loop over collisions
     if (!vertices.empty()) {
       for (const auto& ref : primMatchedTracksRef) {
@@ -2054,6 +2056,10 @@ class TPCTimeSeries : public Task
                 // count TRD-matched PV contributors
                 if (source == TrkSrc::ITSTPCTRD || source == TrkSrc::ITSTPCTRDTOF) {
                   ++nContributors_TRD[vID];
+                }
+                // count PV contributors with a match in TRD or TOF
+                if (source != TrkSrc::ITSTPC) {
+                  ++nContributors_TRDTOF[vID];
                 }
               } else {
                 ++nContributors_ITS[vID];
@@ -2095,7 +2101,7 @@ class TPCTimeSeries : public Task
     for (int ivtx = 0; ivtx < vertices.size(); ++ivtx) {
       const auto& vtx = vertices[ivtx];
       const float itsFrac = nContributors_ITS[ivtx] / static_cast<float>(vtx.getNContributors());
-      const float itstpcFrac = (nContributors_ITS[ivtx] + nContributors_ITSTPC[ivtx]) / static_cast<float>(vtx.getNContributors());
+      const float trdtofFrac = nContributors_TRDTOF[ivtx] / static_cast<float>(vtx.getNContributors());
 
       const float itsMin = 0.2;
       const float itsMax = 0.8;
@@ -2106,8 +2112,9 @@ class TPCTimeSeries : public Task
         avgVtxITS[3].addValue(vtx.getNContributors());
       }
 
-      const float itstpcMax = 0.95;
-      if (itstpcFrac < itstpcMax) {
+      // less than 95% of the contributors are only ITS or ITS-TPC, i.e. more than 5% are matched to TRD or TOF
+      const float trdtofMin = 0.05;
+      if (trdtofFrac > trdtofMin) {
         avgVtxITSTPC[0].addValue(vtx.getX());
         avgVtxITSTPC[1].addValue(vtx.getY());
         avgVtxITSTPC[2].addValue(vtx.getZ());
