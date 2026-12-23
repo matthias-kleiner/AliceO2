@@ -104,21 +104,25 @@ void EntropyEncoderSpec::run(ProcessingContext& pc)
 
   CompressedClusters clusters;
   static o2::tpc::detail::TriggerInfo trigComp;
+  auto setEmpty = [&clusters]() { // message without content, sent by the entropy decoder for a TF without TPC data: write an empty CTF, otherwise the TF would be incomplete
+    LOG(info) << "no TPC clusters in this TF";
+    clusters.nSliceRows = 0; // there is no array with the number of clusters per row
+  };
 
   if (mFromFile) {
     auto tmp = pc.inputs().get<CompressedClustersROOT*>("input");
-    if (tmp == nullptr) {
-      LOG(error) << "invalid input";
-      return;
+    if (tmp) {
+      clusters = *tmp;
+    } else {
+      setEmpty();
     }
-    clusters = *tmp;
   } else {
     auto tmp = pc.inputs().get<CompressedClustersFlat*>("input");
-    if (tmp == nullptr) {
-      LOG(error) << "invalid input";
-      return;
+    if (tmp) {
+      clusters = *tmp;
+    } else {
+      setEmpty();
     }
-    clusters = *tmp;
   }
   auto triggers = pc.inputs().get<gsl::span<o2::tpc::TriggerInfoDLBZS>>("trigger");
   auto cput = mTimer.CpuTime();
