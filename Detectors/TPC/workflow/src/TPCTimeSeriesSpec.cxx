@@ -39,6 +39,7 @@
 #include "TPCBase/ParameterElectronics.h"
 #include "TPCCalibration/VDriftHelper.h"
 #include "DataFormatsGlobalTracking/RecoContainer.h"
+#include <numeric>
 #include <random>
 #include <chrono>
 #include "DataFormatsTPC/PIDResponse.h"
@@ -700,25 +701,25 @@ class TPCTimeSeries : public Task
 
         const auto dcaAr = mAvgADCAr[slice][type].filterPointsMedian(mCutDCA, mCutRMS);
         bufferDCA.mDCAr_A_Median[slice] = std::get<0>(dcaAr);
-        bufferDCA.mDCAr_A_WeightedMean[slice] = std::get<1>(dcaAr);
+        bufferDCA.mDCAr_A_WeightedMedian[slice] = getWeightedMedian(mAvgADCAr[slice][type], std::get<2>(dcaAr));
         bufferDCA.mDCAr_A_RMS[slice] = std::get<2>(dcaAr);
         bufferDCA.mDCAr_A_NTracks[slice] = std::get<3>(dcaAr);
 
         const auto dcaAz = mAvgADCAz[slice][type].filterPointsMedian(mCutDCA, mCutRMS);
         bufferDCA.mDCAz_A_Median[slice] = std::get<0>(dcaAz);
-        bufferDCA.mDCAz_A_WeightedMean[slice] = std::get<1>(dcaAz);
+        bufferDCA.mDCAz_A_WeightedMedian[slice] = getWeightedMedian(mAvgADCAz[slice][type], std::get<2>(dcaAz));
         bufferDCA.mDCAz_A_RMS[slice] = std::get<2>(dcaAz);
         bufferDCA.mDCAz_A_NTracks[slice] = std::get<3>(dcaAz);
 
         const auto dcaCr = mAvgCDCAr[slice][type].filterPointsMedian(mCutDCA, mCutRMS);
         bufferDCA.mDCAr_C_Median[slice] = std::get<0>(dcaCr);
-        bufferDCA.mDCAr_C_WeightedMean[slice] = std::get<1>(dcaCr);
+        bufferDCA.mDCAr_C_WeightedMedian[slice] = getWeightedMedian(mAvgCDCAr[slice][type], std::get<2>(dcaCr));
         bufferDCA.mDCAr_C_RMS[slice] = std::get<2>(dcaCr);
         bufferDCA.mDCAr_C_NTracks[slice] = std::get<3>(dcaCr);
 
         const auto dcaCz = mAvgCDCAz[slice][type].filterPointsMedian(mCutDCA, mCutRMS);
         bufferDCA.mDCAz_C_Median[slice] = std::get<0>(dcaCz);
-        bufferDCA.mDCAz_C_WeightedMean[slice] = std::get<1>(dcaCz);
+        bufferDCA.mDCAz_C_WeightedMedian[slice] = getWeightedMedian(mAvgCDCAz[slice][type], std::get<2>(dcaCz));
         bufferDCA.mDCAz_C_RMS[slice] = std::get<2>(dcaCz);
         bufferDCA.mDCAz_C_NTracks[slice] = std::get<3>(dcaCz);
         // store combined ITS-TPC DCAs
@@ -2184,6 +2185,30 @@ class TPCTimeSeries : public Task
     mBufferDCA.nPrimVertices.front() = vertices.size();
 
     return indicesITSTPC_vtx;
+  }
+
+  /// \return returns the weighted median of the values: half of the sum of the weights is below it. It is less sensitive to outliers than a weighted mean
+  /// \param avg values and weights after RobustAverage::filterPointsMedian(), which sorts them
+  /// \param stdev standard deviation returned by RobustAverage::filterPointsMedian(), to apply the same cut around the median
+  float getWeightedMedian(const RobustAverage& avg, const float stdev) const
+  {
+    const auto& values = avg.getValues();
+    const auto& weights = avg.getWeigths();
+    if (values.empty() || (values.size() != weights.size())) {
+      return 0;
+    }
+    const float median = values[values.size() / 2];
+    const auto first = std::lower_bound(values.begin(), values.end(), median - mCutRMS * stdev) - values.begin();
+    const auto last = std::upper_bound(values.begin(), values.end(), median + mCutRMS * stdev) - values.begin();
+    const double halfSum = 0.5 * std::accumulate(weights.begin() + first, weights.begin() + last, 0.);
+    double sum = 0;
+    for (auto i = first; i < last; ++i) {
+      sum += weights[i];
+      if (sum >= halfSum) {
+        return values[i];
+      }
+    }
+    return 0;
   }
 
   /// \return returns total number of stored values per TF

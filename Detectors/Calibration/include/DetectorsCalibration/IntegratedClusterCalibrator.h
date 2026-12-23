@@ -174,18 +174,18 @@ struct ITPCC {
 
 /// struct containing time series values
 struct TimeSeries {
-  std::vector<float> mDCAr_A_Median;       ///< integrated 1D DCAr for A-side median in phi/tgl slices
-  std::vector<float> mDCAr_C_Median;       ///< integrated 1D DCAr for C-side weighted mean in phi/tgl slices
-  std::vector<float> mDCAr_A_WeightedMean; ///< integrated 1D DCAr for A-side weighted mean in phi/tgl slices
-  std::vector<float> mDCAr_C_WeightedMean; ///< integrated 1D DCAr for C-side median in phi/tgl slices
+  std::vector<float> mDCAr_A_Median;         ///< integrated 1D DCAr for A-side median in phi/tgl slices
+  std::vector<float> mDCAr_C_Median;         ///< integrated 1D DCAr for C-side median in phi/tgl slices
+  std::vector<float> mDCAr_A_WeightedMedian; ///< integrated 1D DCAr for A-side weighted median in phi/tgl slices
+  std::vector<float> mDCAr_C_WeightedMedian; ///< integrated 1D DCAr for C-side weighted median in phi/tgl slices
   std::vector<float> mDCAr_A_RMS;          ///< integrated 1D DCAr for A-side RMS in phi/tgl slices
   std::vector<float> mDCAr_C_RMS;          ///< integrated 1D DCAr for C-side RMS in phi/tgl slices
   std::vector<float> mDCAr_A_NTracks;      ///< number of tracks used to calculate the DCAs
   std::vector<float> mDCAr_C_NTracks;      ///< number of tracks used to calculate the DCAs
-  std::vector<float> mDCAz_A_Median;       ///< integrated 1D DCAz for A-side median in phi/tgl slices
-  std::vector<float> mDCAz_C_Median;       ///< integrated 1D DCAz for C-side median in phi/tgl slices
-  std::vector<float> mDCAz_A_WeightedMean; ///< integrated 1D DCAz for A-side weighted mean in phi/tgl slices
-  std::vector<float> mDCAz_C_WeightedMean; ///< integrated 1D DCAz for C-side weighted mean in phi/tgl slices
+  std::vector<float> mDCAz_A_Median;         ///< integrated 1D DCAz for A-side median in phi/tgl slices
+  std::vector<float> mDCAz_C_Median;         ///< integrated 1D DCAz for C-side median in phi/tgl slices
+  std::vector<float> mDCAz_A_WeightedMedian; ///< integrated 1D DCAz for A-side weighted median in phi/tgl slices
+  std::vector<float> mDCAz_C_WeightedMedian; ///< integrated 1D DCAz for C-side weighted median in phi/tgl slices
   std::vector<float> mDCAz_A_RMS;          ///< integrated 1D DCAz for A-side RMS in phi/tgl slices
   std::vector<float> mDCAz_C_RMS;          ///< integrated 1D DCAz for C-side RMS in phi/tgl slices
   std::vector<float> mDCAz_A_NTracks;      ///< number of tracks used to calculate the DCAs
@@ -246,10 +246,10 @@ struct TimeSeries {
     mDCAr_A_NTracks.resize(nTotal);
     mDCAz_A_NTracks.resize(nTotal);
     mDCAz_C_NTracks.resize(nTotal);
-    mDCAr_A_WeightedMean.resize(nTotal);
-    mDCAr_C_WeightedMean.resize(nTotal);
-    mDCAz_A_WeightedMean.resize(nTotal);
-    mDCAz_C_WeightedMean.resize(nTotal);
+    mDCAr_A_WeightedMedian.resize(nTotal);
+    mDCAr_C_WeightedMedian.resize(nTotal);
+    mDCAz_A_WeightedMedian.resize(nTotal);
+    mDCAz_C_WeightedMedian.resize(nTotal);
     mMIPdEdxRatioQMaxA.resize(nTotal);
     mMIPdEdxRatioQMaxC.resize(nTotal);
     mMIPdEdxRatioQTotA.resize(nTotal);
@@ -260,7 +260,7 @@ struct TimeSeries {
     mTPCNClC.resize(nTotal);
   }
 
-  ClassDefNV(TimeSeries, 1);
+  ClassDefNV(TimeSeries, 2);
 };
 
 struct ITSTPC_Matching {
