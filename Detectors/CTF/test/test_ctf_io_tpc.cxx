@@ -52,6 +52,7 @@ BOOST_DATA_TEST_CASE(CTFTest, boost_data::make(ANSVersions) ^ boost_data::make(C
   triggers.emplace_back();
   triggers.back().orbit = 1236;
   triggers.back().triggerWord.triggerEntries[0] = (40 & 0xFFF) | ((o2::tpc::TriggerWordDLBZS::TriggerType::Cal & 0x7) << 12) | 0x8000;
+  triggers.back().triggerWord.triggerEntries[1] = (60 & 0xFFF) | ((o2::tpc::TriggerWordDLBZS::TriggerType::PhT & 0x7) << 12) | 0x8000;
 
   std::vector<char> bVec;
   CompressedClustersFlat* ccFlat = nullptr;
@@ -139,6 +140,7 @@ BOOST_DATA_TEST_CASE(CTFTest, boost_data::make(ANSVersions) ^ boost_data::make(C
           auto orb = trigComp.deltaOrbit[it];
           trigComp.deltaOrbit[it] -= prevOrbit;
           prevOrbit = orb;
+          prevBC = trigComp.deltaBC[it]; // the 1st BC of an orbit is stored as it is
         }
       }
     }

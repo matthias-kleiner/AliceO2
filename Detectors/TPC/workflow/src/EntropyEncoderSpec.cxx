@@ -166,6 +166,7 @@ void EntropyEncoderSpec::run(ProcessingContext& pc)
         auto orb = trigComp.deltaOrbit[it];
         trigComp.deltaOrbit[it] -= prevOrbit;
         prevOrbit = orb;
+        prevBC = trigComp.deltaBC[it]; // the 1st BC of an orbit is stored as it is
       }
     }
   }
