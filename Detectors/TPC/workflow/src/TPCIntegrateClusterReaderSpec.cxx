@@ -11,6 +11,7 @@
 
 /// @file   TPCIntegrateClusterReaderSpec.cxx
 
+#include <limits>
 #include <vector>
 #include <boost/algorithm/string/predicate.hpp>
 
@@ -100,6 +101,9 @@ void IntegratedClusterReader::init(InitContext& ic)
 
   mFirstTF = ic.options().get<int>("firstTF");
   mLastTF = ic.options().get<int>("lastTF");
+  if (mLastTF == -1 && mFirstTF > 0) {
+    mLastTF = std::numeric_limits<int>::max(); // the range is only applied if a last TF is set
+  }
   mLane = ic.services().get<const o2::framework::DeviceSpec>().inputTimesliceId;
   mChainEntry = mLane;
   mNLanes = ic.services().get<const o2::framework::DeviceSpec>().maxInputTimeslices;
@@ -170,13 +174,15 @@ void IntegratedClusterReader::run(ProcessingContext& pc)
     return;
   }
 
+  const int chainEntry = mChainEntry;
+  mChainEntry += mNLanes; // go to the next entry also if the file of this one cannot be read
   if (mMetaInFiles.empty()) {
-    const int entry = std::get<1>(mIndices[mChainEntry]);
+    const int entry = std::get<1>(mIndices[chainEntry]);
     LOGP(info, "Processing entry {}", entry);
     mChain->GetEntry(entry);
   } else {
-    const int iFile = std::get<1>(mIndices[mChainEntry]);
-    const int treeEntry = std::get<2>(mIndices[mChainEntry]);
+    const int iFile = std::get<1>(mIndices[chainEntry]);
+    const int treeEntry = std::get<2>(mIndices[chainEntry]);
     LOGP(info, "Processing file {} with TTree index {}", iFile, treeEntry);
     TChainElement* chainEle = (TChainElement*)(mChain->GetListOfFiles()->At(iFile));
 
@@ -207,7 +213,6 @@ void IntegratedClusterReader::run(ProcessingContext& pc)
     }
     mTree->GetEntry(treeEntry);
   }
-  mChainEntry += mNLanes;
 
   // inject correct timing informations
   auto& timingInfo = pc.services().get<o2::framework::TimingInfo>();
