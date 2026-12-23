@@ -609,8 +609,8 @@ class TPCTimeSeries : public Task
 
       auto myThread = [&](int iThread) {
         for (size_t i = iThread; i < loopEnd; i += mNThreads) {
-          if (acceptTrack(tracksTPC[i])) {
-            fillDCA(tracksTPC, tracksITSTPC, vertices, i, iThread, indicesITSTPC, tracksITS, idxTPCTrackToTOFCluster, tofClusters, tpcToTRDMap, trdTracklets, trdCalibTracklets);
+          if (acceptTrack(tracksTPC[ind[i]])) {
+            fillDCA(tracksTPC, tracksITSTPC, vertices, ind[i], iThread, indicesITSTPC, tracksITS, idxTPCTrackToTOFCluster, tofClusters, tpcToTRDMap, trdTracklets, trdCalibTracklets);
           }
         }
       };
@@ -781,8 +781,8 @@ class TPCTimeSeries : public Task
         const std::array<int, 5> bins{tglBin, phiBin, qPtBin, multBin, binInt};
         // fill bins
         for (auto bin : bins) {
-          // make DCA cut - select only good tracks
-          if ((std::abs(dcar - bufferDCAMedR[bin]) < (bufferDCARMSR[bin] * mCutRMS)) && (std::abs(dcaz - bufferDCAMedZ[bin]) < (bufferDCARMSZ[bin] * mCutRMS))) {
+          // make DCA cut - select only good tracks. Without vertices there is no DCAz (dcaz = 0) to cut on
+          if ((std::abs(dcar - bufferDCAMedR[bin]) < (bufferDCARMSR[bin] * mCutRMS)) && ((dcaz == 0) || (std::abs(dcaz - bufferDCAMedZ[bin]) < (bufferDCARMSZ[bin] * mCutRMS)))) {
             const auto gID = val.gID[i];
             mAvgEff[bin][0].addValue(hasITS);
             // count tpc only tracks not matched
@@ -1405,7 +1405,7 @@ class TPCTimeSeries : public Task
 
     // make check to avoid crash in case no or less ITS tracks have been found!
     const int idxITSTrack = (hasITSTPC && (gID == o2::dataformats::GlobalTrackID::Source::ITS)) ? tracksITSTPC[idxITSTPC.front()].getRefITS().getIndex() : -1;
-    const bool idxITSCheck = (idxITSTrack != -1);
+    const bool idxITSCheck = (idxITSTrack >= 0) && (idxITSTrack < tracksITS.size()); // the ITS tracks might not be in the requested sources
 
     const int nClITS = idxITSCheck ? tracksITS[idxITSTrack].getNClusters() : -1;
     float chi2ITS = idxITSCheck ? tracksITS[idxITSTrack].getChi2() : -1;
@@ -1461,7 +1461,7 @@ class TPCTimeSeries : public Task
           // make cut around DCA to vertex due to gammas
           if ((std::abs(dcaITSTPCTmp[0]) < maxITSTPCDCAr_comb) && (std::abs(dcaITSTPCTmp[1]) < maxITSTPCDCAz_comb)) {
             // propagate TPC track to ITS track and store delta track parameters
-            if (idxITSTrack >= 0 && track.rotate(tracksITS[idxITSTrack].getAlpha()) && propagator->propagateTo(track, trackITSTPCTmp.getX(), false, mMaxSnp, mFineStep, mMatType)) {
+            if (idxITSCheck && track.rotate(tracksITS[idxITSTrack].getAlpha()) && propagator->propagateTo(track, trackITSTPCTmp.getX(), false, mMaxSnp, mFineStep, mMatType)) {
               o2::track::TrackPar trackITS(tracksITS[idxITSTrack]);
               const bool propITSOk = propagator->propagateTo(trackITS, trackITSTPCTmp.getX(), false, mMaxSnp, mFineStep, mMatType);
               if (propITSOk) {
@@ -2035,6 +2035,9 @@ class TPCTimeSeries : public Task
         // loop over ITS and ITS-TPC sources
         const std::array<TrkSrc, 5> sources = {TrkSrc::ITSTPC, TrkSrc::ITSTPCTRD, TrkSrc::ITSTPCTOF, TrkSrc::ITSTPCTRDTOF, TrkSrc::ITS};
         for (auto source : sources) {
+          if (!recoData.isTrackSourceLoaded(source)) {
+            continue; // the contributors of sources which were not requested cannot be accessed
+          }
           const int vID = ref.getVtxID(); // vertex ID
           const int firstEntry = ref.getFirstEntryOfSource(source);
           const int nEntries = ref.getEntriesOfSource(source);
@@ -2247,7 +2250,7 @@ o2::framework::DataProcessorSpec getTPCTimeSeriesSpec(const bool disableWriter, 
   }
 
   const bool enableAskMatLUT = matType == o2::base::Propagator::MatCorrType::USEMatCorrLUT;
-  auto ccdbRequest = std::make_shared<o2::base::GRPGeomRequest>(!disableWriter,                 // orbitResetTime
+  auto ccdbRequest = std::make_shared<o2::base::GRPGeomRequest>(true,                           // orbitResetTime
                                                                 enableUnbinnedWriter,           // GRPECS only when the unbinned trdInReadout can be written
                                                                 false,                          // GRPLHCIF
                                                                 true,                           // GRPMagField
