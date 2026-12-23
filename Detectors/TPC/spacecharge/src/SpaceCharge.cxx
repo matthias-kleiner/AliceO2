@@ -1377,6 +1377,25 @@ class TH3BinContent
   const float* mDataF{};  ///< bin array of a TH3F
   const double* mDataD{}; ///< bin array of a TH3D
 };
+
+/// bins of an axis which overlap with the range [low, up] and the length of the overlap
+struct AxisOverlap {
+  AxisOverlap(const TAxis& axis, const double low, const double up) { add(axis, low, up); }
+
+  void add(const TAxis& axis, const double low, const double up)
+  {
+    const int firstBin = std::max(1, axis.FindFixBin(low));
+    const int lastBin = std::min(axis.GetNbins(), axis.FindFixBin(up));
+    for (int bin = firstBin; bin <= lastBin; ++bin) {
+      const double overlap = std::min(up, axis.GetBinUpEdge(bin)) - std::max(low, axis.GetBinLowEdge(bin));
+      if (overlap > 1e-6 * axis.GetBinWidth(bin)) { // no contribution from bins which are only touched (rounding)
+        bins.emplace_back(bin, overlap);
+      }
+    }
+  }
+
+  std::vector<std::pair<int, double>> bins; ///< bin number, length of the overlap
+};
 } // namespace
 
 template <typename DataT>
@@ -1389,134 +1408,65 @@ template <typename DataT>
 template <typename BinContent>
 void SpaceCharge<DataT>::fillChargeDensityFromHisto(const TAxis& axisPhiOrig, const TAxis& axisROrig, const TAxis& axisZOrig, const BinContent& getBinContentOrig)
 {
-  const unsigned short nBinsZNew = mParamGrid.NZVertices;
-  const unsigned short nBinsRNew = mParamGrid.NRVertices;
-  const unsigned short nBinsPhiNew = mParamGrid.NPhiVertices;
+  const int nZ = mParamGrid.NZVertices;
+  const int nR = mParamGrid.NRVertices;
+  const int nPhi = mParamGrid.NPhiVertices;
 
   initContainer(mDensity[Side::A], true);
   initContainer(mDensity[Side::C], true);
 
-  const int nBinsZNewTwo = 2 * nBinsZNew;
-  const TAxis axisPhiNew(nBinsPhiNew, axisPhiOrig.GetBinLowEdge(1), axisPhiOrig.GetBinUpEdge(axisPhiOrig.GetNbins()));
-  const TAxis axisRNew(nBinsRNew, axisROrig.GetBinLowEdge(1), axisROrig.GetBinUpEdge(axisROrig.GetNbins()));
-  const TAxis axisZNew(nBinsZNewTwo, axisZOrig.GetBinLowEdge(1), axisZOrig.GetBinUpEdge(axisZOrig.GetNbins()));
+  // the density at a vertex is the mean of the histogram in the cell around the vertex: +- half of the grid spacing.
+  // The first and last vertices in r and z are at the edges of the histogram, only the half of the cell inside of the histogram is used. The phi direction is periodic
+  std::vector<AxisOverlap> overlapPhi;
+  const double phiMin = axisPhiOrig.GetXmin();
+  const double phiMax = axisPhiOrig.GetXmax();
+  const double spacingPhi = (phiMax - phiMin) / nPhi;
+  for (int iPhi = 0; iPhi < nPhi; ++iPhi) {
+    const double phi = phiMin + iPhi * spacingPhi;
+    overlapPhi.emplace_back(axisPhiOrig, std::max(phiMin, phi - spacingPhi / 2), phi + spacingPhi / 2);
+    if (iPhi == 0) {
+      overlapPhi.back().add(axisPhiOrig, phiMax - spacingPhi / 2, phiMax);
+    }
+  }
+
+  std::vector<AxisOverlap> overlapR;
+  const double rMin = axisROrig.GetXmin();
+  const double rMax = axisROrig.GetXmax();
+  const double spacingR = (rMax - rMin) / (nR - 1);
+  for (int iR = 0; iR < nR; ++iR) {
+    const double radius = rMin + iR * spacingR;
+    overlapR.emplace_back(axisROrig, std::max(rMin, radius - spacingR / 2), std::min(rMax, radius + spacingR / 2));
+  }
+
+  // z = 0 (central electrode) is the first vertex of both sides, only the bins of the same side are used
+  std::vector<AxisOverlap> overlapZ[SIDES];
+  const double zMax = axisZOrig.GetXmax();
+  const double zMin = axisZOrig.GetXmin();
+  const double spacingZA = zMax / (nZ - 1);
+  const double spacingZC = zMin / (nZ - 1);
+  for (int iZ = 0; iZ < nZ; ++iZ) {
+    overlapZ[Side::A].emplace_back(axisZOrig, std::max(0., (iZ - 0.5) * spacingZA), std::min(zMax, (iZ + 0.5) * spacingZA));
+    overlapZ[Side::C].emplace_back(axisZOrig, std::max(zMin, (iZ + 0.5) * spacingZC), std::min(0., (iZ - 0.5) * spacingZC));
+  }
 
 #pragma omp parallel for num_threads(sNThreads)
-  for (int iBinPhi = 1; iBinPhi <= nBinsPhiNew; ++iBinPhi) {
-    const auto phiLowEdge = axisPhiNew.GetBinLowEdge(iBinPhi);
-    const auto phiUpEdge = axisPhiNew.GetBinUpEdge(iBinPhi);
-
-    const int phiLowBinOrig = axisPhiOrig.FindBin(phiLowEdge);
-    const int phiUpBinOrig = axisPhiOrig.FindBin(phiUpEdge);
-
-    // calculate the weights (area of original bin lies in the new bin / binwidthOrig) of the first and last bins
-    const auto binWidthPhiOrig = axisPhiOrig.GetBinWidth(phiLowBinOrig);
-    const auto lowerBinWeightPhi = std::abs(phiLowEdge - axisPhiOrig.GetBinUpEdge(phiLowBinOrig)) / binWidthPhiOrig;
-    const auto upperBinWeightPhi = std::abs(phiUpEdge - axisPhiOrig.GetBinLowEdge(phiUpBinOrig)) / binWidthPhiOrig;
-
-    for (int iBinR = 1; iBinR <= nBinsRNew; ++iBinR) {
-      const auto rLowEdge = axisRNew.GetBinLowEdge(iBinR);
-      const auto rUpEdge = axisRNew.GetBinUpEdge(iBinR);
-
-      const int rLowBinOrig = axisROrig.FindBin(rLowEdge);
-      const int rUpBinOrig = axisROrig.FindBin(rUpEdge);
-
-      // calculate the weights (area of original bin lies in the new bin / binwidthOrig) of the first and last bins
-      const auto binWidthROrig = axisROrig.GetBinWidth(rLowBinOrig);
-      const auto lowerBinWeightR = std::abs(rLowEdge - axisROrig.GetBinUpEdge(rLowBinOrig)) / binWidthROrig;
-      const auto upperBinWeightR = std::abs(rUpEdge - axisROrig.GetBinLowEdge(rUpBinOrig)) / binWidthROrig;
-
-      for (int iBinZ = 1; iBinZ <= nBinsZNewTwo; ++iBinZ) {
-        const auto zLowEdge = axisZNew.GetBinLowEdge(iBinZ);
-        const auto zUpEdge = axisZNew.GetBinUpEdge(iBinZ);
-        const auto zCenter = axisZNew.GetBinCenter(iBinZ);
-
-        int zLowBinOrig = axisZOrig.FindBin(zLowEdge);
-        int zUpBinOrig = axisZOrig.FindBin(zUpEdge);
-        const int currside = getSide(zCenter); // set the side of the current z-bin
-        // get the side of the lowest and uppest bin from the orig histo
-        const int sideLowOrig = getSide(axisZOrig.GetBinCenter(zLowBinOrig));
-        const int sideUpOrig = getSide(axisZOrig.GetBinCenter(zUpBinOrig));
-
-        // make bounds/side check of the zLowBinOrig and zUpBinOrig bins. They must be on the same side as the currside!!!
-        if (currside != sideLowOrig && zLowBinOrig != zUpBinOrig) {
-          // if the lower bins from the orig histo are not on the same side as the rebinned increase the binnumber until they are on the same side
-          bool notequal = true;
-          do {
-            zLowBinOrig += 1;
-            if (zLowBinOrig > zUpBinOrig) {
-              LOGP(warning, "SOMETHING WENT WRONG: SETTING BINS TO: {}", zUpBinOrig);
-              zLowBinOrig = zUpBinOrig;
-              notequal = false;
-            }
-            const int sideTmp = getSide(axisZOrig.GetBinCenter(zLowBinOrig));
-            if (sideTmp == currside) {
-              notequal = false;
-            }
-          } while (notequal);
-        }
-
-        if (currside != sideUpOrig && zLowBinOrig != zUpBinOrig) {
-          // if the upper bins from the orig histo are not on the same side as the rebinned increase the binnumber until they are on the same side
-          bool notequal = true;
-          do {
-            zUpBinOrig -= 1;
-            if (zUpBinOrig < zLowBinOrig) {
-              LOGP(warning, "SOMETHING WENT WRONG: SETTING BINS TO: {}", zLowBinOrig);
-              zUpBinOrig = zLowBinOrig;
-              notequal = false;
-            }
-            const int sideTmp = getSide(axisZOrig.GetBinCenter(zUpBinOrig));
-            if (sideTmp == currside) {
-              notequal = false;
-            }
-          } while (notequal);
-        }
-
-        const auto binWidthZOrig = axisZOrig.GetBinWidth(zLowBinOrig);
-        const auto lowerBinWeightZ = std::abs(zLowEdge - axisZOrig.GetBinUpEdge(zLowBinOrig)) / binWidthZOrig;
-        const auto upperBinWeightZ = std::abs(zUpEdge - axisZOrig.GetBinLowEdge(zUpBinOrig)) / binWidthZOrig;
-
-        // get the mean value of the original histogram of the found bin range
-        DataT sum = 0;
-        DataT sumW = 0;
-        for (int iPhi = phiLowBinOrig; iPhi <= phiUpBinOrig; ++iPhi) {
-          DataT weightPhi = 1;
-          if (iPhi == phiLowBinOrig) {
-            weightPhi = lowerBinWeightPhi;
-          } else if (iPhi == phiUpBinOrig) {
-            weightPhi = upperBinWeightPhi;
-          }
-
-          for (int iR = rLowBinOrig; iR <= rUpBinOrig; ++iR) {
-            DataT weightR = 1;
-            if (iR == rLowBinOrig) {
-              weightR = lowerBinWeightR;
-            } else if (iR == rUpBinOrig) {
-              weightR = upperBinWeightR;
-            }
-
-            for (int iZ = zLowBinOrig; iZ <= zUpBinOrig; ++iZ) {
-              DataT weightZ = 1;
-              if (iZ == zLowBinOrig) {
-                weightZ = lowerBinWeightZ;
-              } else if (iZ == zUpBinOrig) {
-                weightZ = upperBinWeightZ;
+  for (int iPhi = 0; iPhi < nPhi; ++iPhi) {
+    for (int iR = 0; iR < nR; ++iR) {
+      for (const auto side : {Side::A, Side::C}) {
+        for (int iZ = 0; iZ < nZ; ++iZ) {
+          double sum = 0;
+          double sumW = 0;
+          for (const auto& [binPhi, weightPhi] : overlapPhi[iPhi].bins) {
+            for (const auto& [binR, weightR] : overlapR[iR].bins) {
+              for (const auto& [binZ, weightZ] : overlapZ[side][iZ].bins) {
+                const double weight = weightPhi * weightR * weightZ;
+                sum += weight * getBinContentOrig(binPhi, binR, binZ);
+                sumW += weight;
               }
-              const auto val = getBinContentOrig(iPhi, iR, iZ);
-              // if(val==0){
-              // what to do now???
-              // }
-              const auto totalWeight = weightPhi * weightR * weightZ;
-              sum += val * totalWeight;
-              sumW += totalWeight;
             }
           }
+          mDensity[side](iZ, iR, iPhi) = (sumW > 0) ? static_cast<DataT>(sum / sumW) : 0;
         }
-        sum /= sumW;
-        const Side side = (iBinZ > mParamGrid.NZVertices) ? Side::A : Side::C;
-        const int iZ = (side == Side::A) ? (iBinZ - mParamGrid.NZVertices - 1) : (mParamGrid.NZVertices - iBinZ);
-        mDensity[side](iZ, iBinR - 1, iBinPhi - 1) = sum;
       }
     }
   }

@@ -334,6 +334,38 @@ BOOST_AUTO_TEST_CASE(SpaceCharge_densityFromBufferedHisto_test)
   BOOST_CHECK_EQUAL(getNDifferentDensity(sc, scBuffer), 0);
 }
 
+/// density at the vertices from a histogram: a known density has to be found at the right position, also at phi = 0 (periodic) and with a different binning
+BOOST_AUTO_TEST_CASE(SpaceCharge_densityFromHistoPosition_test)
+{
+  SC::setNThreads(4);
+  const int nPhi = 36;
+  const int nVertices = 17;
+  const auto density = [](const DataT phi, const DataT r, const DataT z) { return 10 + std::cos(3 * (phi - 0.2)) + 0.01 * r + (z > 0 ? 0.02 : 0.03) * std::abs(z); };
+  for (const int nBinsPhi : {nPhi, 4 * nPhi, 100}) {
+    TH3F h("h", "", nBinsPhi, 0, 2 * M_PI, 170, 83.5, 254.5, 400, -249.525, 249.525);
+    for (int iPhi = 1; iPhi <= h.GetNbinsX(); ++iPhi) {
+      for (int iR = 1; iR <= h.GetNbinsY(); ++iR) {
+        for (int iZ = 1; iZ <= h.GetNbinsZ(); ++iZ) {
+          h.SetBinContent(iPhi, iR, iZ, density(h.GetXaxis()->GetBinCenter(iPhi), h.GetYaxis()->GetBinCenter(iR), h.GetZaxis()->GetBinCenter(iZ)));
+        }
+      }
+    }
+    SC sc(0, nVertices, nVertices, nPhi);
+    sc.fillChargeDensityFromHisto(h);
+    for (const auto side : {Side::A, Side::C}) {
+      DataT maxDiff = 0;
+      for (int iPhi = 0; iPhi < nPhi; ++iPhi) {
+        for (int iR = 1; iR < nVertices - 1; ++iR) {
+          for (int iZ = 1; iZ < nVertices - 1; ++iZ) {
+            maxDiff = std::max(maxDiff, std::abs(sc.getDensity(iZ, iR, iPhi, side) - density(sc.getPhiVertex(iPhi, side), sc.getRVertex(iR, side), sc.getZVertex(iZ, side))));
+          }
+        }
+      }
+      BOOST_CHECK_SMALL(maxDiff, 0.04); // a shift of half a phi vertex gives 0.26. The rest is from the averaging in phi
+    }
+  }
+}
+
 /// density from A-side and C-side histograms with a different binning: the histograms must not be read outside of their bin arrays.
 /// A different number of bins is an error (the density is not changed and false is returned), a different range is read with the bin numbers of the A side (as before)
 BOOST_AUTO_TEST_CASE(SpaceCharge_densityFromHistoBinning_test)
