@@ -17,6 +17,7 @@
 #include "DataFormatsTPC/Defs.h"
 #include "DataFormatsTPC/TrackTPC.h"
 #include "TH2.h"
+#include "TList.h"
 #include "TPCQC/PID.h"
 #include <array>
 #include <cmath>
@@ -30,7 +31,7 @@ BOOST_AUTO_TEST_CASE(ReadWriteROOTFile)
 namespace
 {
 /// track with a momentum of 0.5 GeV/c, clusters in all rows and the dE/dx of a MIP
-o2::tpc::TrackTPC makeTrack(int charge, float alpha, float bz)
+o2::tpc::TrackTPC makeTrack(int charge, float alpha, float bz, o2::track::PID pid = o2::track::PID::Pion)
 {
   const std::array<float, 5> par{1.f, 10.f, 0.1f, 0.1f, charge / 0.5f};
   const o2::track::TrackParCov inner(85.f, alpha, par, std::array<float, 15>{});
@@ -40,6 +41,7 @@ o2::tpc::TrackTPC makeTrack(int charge, float alpha, float bz)
 
   o2::tpc::TrackTPC track;
   static_cast<o2::track::TrackParCov&>(track) = inner;
+  track.setPID(pid);
   track.setOuterParam(std::move(outer));
   track.setClusterRef(0, 152);
   track.setHasASideClusters();
@@ -77,5 +79,29 @@ BOOST_AUTO_TEST_CASE(Sector)
         }
       }
     }
+  }
+}
+
+// merging the histograms with the PID hypothesis does not change the hypothesis
+BOOST_AUTO_TEST_CASE(MergeHypothesis)
+{
+  std::array<o2::tpc::qc::PID, 3> parts;
+  for (auto& part : parts) {
+    part.setPIDCuts(60, 1., 10., 70., 0.05, 20., 0.45, 0.55, true, true);
+    part.initializeHistograms();
+    for (int i = 0; i < 5; ++i) {
+      part.processTrack(makeTrack(1, 0.f, 5.f, o2::track::PID::Kaon), 1);
+      part.processTrack(makeTrack(-1, 0.f, 5.f, o2::track::PID::Proton), 1);
+    }
+  }
+  for (const auto& [name, id] : {std::pair{"hdEdxVspHypoPos", o2::track::PID::Kaon}, std::pair{"hdEdxVspHypoNeg", o2::track::PID::Proton}}) {
+    auto& merged = parts[0].getMapOfHisto().at(name)[0];
+    BOOST_CHECK_CLOSE(merged->GetMaximum(), id + 1., 1e-4);
+    TList list;
+    list.Add(parts[1].getMapOfHisto().at(name)[0].get());
+    list.Add(parts[2].getMapOfHisto().at(name)[0].get());
+    merged->Merge(&list);
+    BOOST_CHECK_CLOSE(merged->GetMaximum(), id + 1., 1e-4);
+    BOOST_CHECK_EQUAL(merged->GetEntries(), 15);
   }
 }
