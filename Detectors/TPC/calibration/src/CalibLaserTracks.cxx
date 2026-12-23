@@ -63,7 +63,10 @@ void CalibLaserTracks::fill(const gsl::span<const TrackTPC> tracks, float tp)
   mCalibDataTF.firstTime = mTFstart;
   mCalibDataTF.lastTime = tfEnd;
 
-  mAvgTP = (mAvgTP * mCalibData.processedTFs + tp) / (mCalibData.processedTFs + 1);
+  if (tp > 0) { // 0 if there is no pressure for this TF
+    mAvgTP = (mAvgTP * mNTFsTP + tp) / (mNTFsTP + 1);
+    ++mNTFsTP;
+  }
   mAvgDriftV = (mAvgDriftV * mCalibData.processedTFs + mDriftV) / (mCalibData.processedTFs + 1);
 
   // ===| TF counters |===
@@ -282,10 +285,9 @@ void CalibLaserTracks::merge(const CalibLaserTracks* other)
   mCalibData.firstTime = std::min(mCalibData.firstTime, other->mCalibData.firstTime);
   mCalibData.lastTime = std::max(mCalibData.lastTime, other->mCalibData.lastTime);
 
-  if ((mAvgTP > 0) && (other->mAvgTP > 0)) {
-    mAvgTP = (mAvgTP + other->mAvgTP) / 2.0;
-  } else if (other->mAvgTP > 0) {
-    mAvgTP = other->mAvgTP;
+  if (const auto nTFsTP = mNTFsTP + other->mNTFsTP; nTFsTP > 0) {
+    mAvgTP = (mAvgTP * mNTFsTP + other->mAvgTP * other->mNTFsTP) / nTFsTP;
+    mNTFsTP = nTFsTP;
   }
 
   if ((mAvgDriftV > 0) && (other->mAvgDriftV > 0)) {

@@ -178,6 +178,14 @@ o2_add_test(IDCFourierTransform
             LABELS tpc
             CONFIGURATIONS RelWithDebInfo Release MinSizeRel)
 
+o2_add_test(VDriftCalibration
+            COMPONENT_NAME calibration
+            PUBLIC_LINK_LIBRARIES O2::TPCCalibration
+            SOURCES test/testO2TPCVDriftCalibration.cxx
+            ENVIRONMENT O2_ROOT=${CMAKE_BINARY_DIR}/stage
+            LABELS tpc
+            CONFIGURATIONS RelWithDebInfo Release MinSizeRel)
+
 o2_add_test(IDCAverageGroup
             LABELS tpc
             PUBLIC_LINK_LIBRARIES O2::TPCCalibration

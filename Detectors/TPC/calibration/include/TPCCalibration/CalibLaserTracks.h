@@ -165,6 +165,7 @@ class CalibLaserTracks
   float mTOffsetMUS{0};                                        ///< time offset in \mus to impose
   float mZbinWidth{0};                                         ///< width of a bin in us
   float mAvgTP{0};                                             ///< ratio of average temperature over pressure
+  size_t mNTFsTP{0};                                           ///< number of time frames with valid temperature over pressure, used in mAvgTP
   float mAvgDriftV{0};                                         ///< average drift velocity used for the laser track calibration
   uint64_t mTFstart{0};                                        ///< start time of processed time frames
   uint64_t mTFend{0};                                          ///< end time of processed time frames
@@ -187,7 +188,7 @@ class CalibLaserTracks
   /// perform fits on the matched z-position pairs to extract the drift velocity correction factor and trigger offset
   void fillCalibData(LtrCalibData& calibData, const std::vector<TimePair>& pairsA, const std::vector<TimePair>& pairsC);
 
-  ClassDefNV(CalibLaserTracks, 2);
+  ClassDefNV(CalibLaserTracks, 3);
 };
 
 } // namespace o2::tpc

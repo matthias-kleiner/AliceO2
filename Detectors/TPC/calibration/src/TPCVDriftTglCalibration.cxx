@@ -46,11 +46,12 @@ void TPCVDriftTglCalibration::finalizeSlot(Slot& slot)
   const auto* h = cont->histo.get();
   auto nx = h->getNBinsX(), ny = h->getNBinsY();
   std::array<double, 3> parg;
-  ROOT::Math::SMatrix<double, 3, 3, ROOT::Math::MatRepSym<double, 3>> mat;
   double sS = 0, sX = 0, sY = 0, sXX = 0, sXY = 0;
   int npval = 0;
   for (auto ix = nx; ix--;) {
     const auto sliceY = h->getSliceY(ix);
+    // not filled by fitGaus if there are only 1 or 2 bins: such slices have no error (0) and are skipped below
+    ROOT::Math::SMatrix<double, 3, 3, ROOT::Math::MatRepSym<double, 3>> mat{};
     auto chi2 = o2::math_utils::fitGaus(ny, sliceY.data(), h->getYMin(), h->getYMax(), parg, &mat);
     if (chi2 < -2) { // failed
       continue;

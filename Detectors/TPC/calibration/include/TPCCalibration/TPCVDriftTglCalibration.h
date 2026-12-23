@@ -29,6 +29,7 @@ struct TPCVDTglContainer {
   std::unique_ptr<o2::dataformats::FlatHisto2D_f> histo;
   size_t entries = 0;
   size_t nTFProc = 0;
+  size_t nTFProcTP = 0; ///< number of TFs with valid temperature over pressure
   double driftVFullMean = 0.;
   static float tOffsetRef;
   static float driftVRef;
@@ -43,6 +44,8 @@ struct TPCVDTglContainer {
   {
     histo = std::make_unique<o2::dataformats::FlatHisto2D_f>(*(src.histo.get()));
     entries = src.entries;
+    nTFProc = src.nTFProc;
+    nTFProcTP = src.nTFProcTP;
     tp = src.tp;
     driftVFullMean = src.driftVFullMean;
   }
@@ -70,7 +73,10 @@ struct TPCVDTglContainer {
       LOGP(warn, "data with VDriftRef={} were received while initially was set to {}, keep old one", vref, driftVRef);
     }
     driftVFullMean = (driftVFullMean * nTFProc + vfull) / (nTFProc + 1);
-    tp = (tp * nTFProc + temperaturePressure) / (nTFProc + 1);
+    if (temperaturePressure > 0) { // 0 if there is no pressure for this TF
+      tp = (tp * nTFProcTP + temperaturePressure) / (nTFProcTP + 1);
+      nTFProcTP++;
+    }
     if (tOffsetRef == 0.f) {
       tOffsetRef = data[1].first; // assign 1st full toffset as a reference
     }
@@ -79,11 +85,16 @@ struct TPCVDTglContainer {
 
   void merge(const TPCVDTglContainer* other)
   {
-    const int norm = nTFProc + other->nTFProc;
+    const size_t norm = nTFProc + other->nTFProc;
     if (norm > 0) {
-      tp = (tp * nTFProc + other->tp * other->nTFProc) / norm;
       driftVFullMean = (driftVFullMean * nTFProc + other->driftVFullMean * other->nTFProc) / norm;
     }
+    const size_t normTP = nTFProcTP + other->nTFProcTP;
+    if (normTP > 0) {
+      tp = (tp * nTFProcTP + other->tp * other->nTFProcTP) / normTP;
+    }
+    nTFProc = norm; // needed as weight when the slot is filled further
+    nTFProcTP = normTP;
     entries += other->entries;
     histo->add(*(other->histo));
     LOGP(debug, "Old entries:{} New entries:{} oldSum: {} newSum: {}", other->entries, entries, other->histo->getSum(), histo->getSum());
@@ -93,7 +104,14 @@ struct TPCVDTglContainer {
   {
     LOG(info) << "Nentries = " << entries;
   }
-  ClassDefNV(TPCVDTglContainer, 2);
+  /// the references are common for all slots of a run, they have to be taken again for a new run
+  static void resetReferences()
+  {
+    tOffsetRef = 0.f;
+    driftVRef = 0.f;
+  }
+
+  ClassDefNV(TPCVDTglContainer, 3);
 };
 
 class TPCVDriftTglCalibration final : public o2::calibration::TimeSlotCalibration<TPCVDTglContainer>
@@ -114,6 +132,11 @@ class TPCVDriftTglCalibration final : public o2::calibration::TimeSlotCalibratio
 
   bool hasEnoughData(const Slot& slot) const final { return slot.getContainer()->entries >= mMineEntriesPerSlot; }
   void initOutput() final;
+  void reset() final
+  {
+    o2::calibration::TimeSlotCalibration<TPCVDTglContainer>::reset();
+    TPCVDTglContainer::resetReferences();
+  }
   void finalizeSlot(Slot& slot) final;
   Slot& emplaceNewSlot(bool front, TFType tstart, TFType tend) final;
 
