@@ -422,10 +422,8 @@ void CalibdEdx::fitHistGaus(TLinearFitter& fitter, CalibdEdxCorrection& corr, co
 
               // make gaussian fit
               if (iter == 0) {
-                int maxElementIndex = std::max_element(boostHist1d.begin(), boostHist1d.end()) - boostHist1d.begin() - 1;
-                if (maxElementIndex < 0) {
-                  maxElementIndex = 0;
-                }
+                // the histogram has no underflow bin: the first element is bin 0
+                const int maxElementIndex = std::max_element(boostHist1d.begin(), boostHist1d.end()) - boostHist1d.begin();
                 float maxElementCenter = 0.5 * (boostHist1d.axis(0).bin(maxElementIndex).upper() + boostHist1d.axis(0).bin(maxElementIndex).lower());
 
                 lowerCut = (1.f - mFitLowCutFactor * mFitCut) * maxElementCenter;
