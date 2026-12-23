@@ -52,6 +52,26 @@ const float binsdEdxTot_MaxValue = 6000.;
 const auto binsdEdxTot_Log = o2::tpc::qc::helpers::makeLogBinning(binNumber, 5, binsdEdxTot_MaxValue);
 const auto binsdEdxMax_Log = o2::tpc::qc::helpers::makeLogBinning(binNumber, 5, 2000);
 
+namespace
+{
+/// Field for the extrapolation of a track inside of the TPC. It is calculated from the change of the direction between the inner and the outer parameters, since the field of the run is not known here.
+/// \return false if the track is too short or bends by more than 90 degrees
+bool getFieldFromTrack(const o2::tpc::TrackTPC& track, float& bz)
+{
+  constexpr float MinLengthX = 10.f; // cm
+  const auto& outer = track.getOuterParam();
+  const float dAlpha = outer.getAlpha() - track.getAlpha();
+  const float dx = outer.getX() * std::cos(dAlpha) - outer.getY() * std::sin(dAlpha) - track.getX();
+  const float phiOuter = std::asin(outer.getSnp()) + dAlpha; // in the frame of the inner parameters
+  const float curvaturePerField = track.getCurvature(1.f);
+  if (dx < MinLengthX || std::cos(phiOuter) <= 0.f || curvaturePerField == 0.f) {
+    return false;
+  }
+  bz = (std::sin(phiOuter) - track.getSnp()) / (dx * curvaturePerField);
+  return true;
+}
+} // namespace
+
 //______________________________________________________________________________
 void PID::initializeHistograms()
 {
@@ -158,13 +178,15 @@ bool PID::processTrack(const o2::tpc::TrackTPC& track, size_t nTracks)
       mMapHist["hdEdxTotVspNeg"][0]->Fill(pTPC, dEdxTot[0]);
     }
   }
+  float bz = 0.f;
+  const bool hasField = getFieldFromTrack(track, bz);
   for (size_t idEdxType = 0; idEdxType < rocNames.size(); ++idEdxType) {
     bool ok = false;
-    float sec = 18.f * o2::math_utils::to02PiGen(track.getXYZGloAt(xks[idEdxType], 2, ok).Phi()) / o2::constants::math::TwoPI;
+    float sec = 18.f * o2::math_utils::to02PiGen(track.getXYZGloAt(xks[idEdxType], bz, ok).Phi()) / o2::constants::math::TwoPI;
     if (track.hasCSideClusters()) {
       sec += 18.f;
     }
-    if (!ok) {
+    if (!ok || !hasField) {
       sec = -1;
     }
 
