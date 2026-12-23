@@ -238,6 +238,9 @@ void Digitizer::process(const std::vector<o2::tpc::HitGroup>& hits,
         const MCCompLabel label(MCTrackID, eventID, sourceID, false);
         sampaProcessing.getShapedSignal(ADCsignal, absoluteTime, mSignalArray);
         for (float i = 0; i < nShapedPoints; ++i) {
+          if (!(mSignalArray[i] > 0.f)) {
+            continue; // no charge (always the case for the first sample), must not add an MC label
+          }
           const float time = absoluteTime + i * eleParam.ZbinWidth;
           mDigitContainer.addDigit(label, digiPadPos.getCRU(), sampaProcessing.getTimeBinFromTime(time), globalPad,
                                    mSignalArray[i]);
