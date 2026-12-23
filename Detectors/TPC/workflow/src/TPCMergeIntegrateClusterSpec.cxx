@@ -229,12 +229,12 @@ class TPCMergeIntegrateClusters : public Task
             // check if map changed. if it changed update the map in the CCDB and store new map in buffer
             if (!(*padStatusMap.get() == *mPadFlagsMap.get())) {
               LOGP(info, "Pad status map changed");
+              mPadFlagsMap = std::move(padStatusMap);
               o2::ccdb::CcdbObjectInfo ccdbInfoPadFlags(CDBTypeMap.at(CDBType::CalIDCPadStatusMapA), std::string{}, std::string{}, std::map<std::string, std::string>{}, intervals[i].first, intervals[i].second);
               imageFlagMap = o2::ccdb::CcdbApi::createObjectImage(mPadFlagsMap.get(), &ccdbInfoPadFlags);
               LOGP(info, "Sending object {} / {} of size {} bytes, valid for {} : {} ", ccdbInfoPadFlags.getPath(), ccdbInfoPadFlags.getFileName(), imageFlagMap->size(), ccdbInfoPadFlags.getStartValidityTimestamp(), ccdbInfoPadFlags.getEndValidityTimestamp());
               output.snapshot(Output{o2::calibration::Utils::gDataOriginCDBPayload, getDataDescriptionCCDBITPCPadFlag(), 0}, *imageFlagMap.get());
               output.snapshot(Output{o2::calibration::Utils::gDataOriginCDBWrapper, getDataDescriptionCCDBITPCPadFlag(), 0}, ccdbInfoPadFlags);
-              mPadFlagsMap = std::move(padStatusMap);
             }
           }
         }
@@ -284,7 +284,7 @@ class TPCMergeIntegrateClusters : public Task
 
         if (mMetaFileDir != "/dev/null") {
           o2::dataformats::FileMetaData calMetaData;
-          calMetaData.fillFileData(calibFName);
+          calMetaData.fillFileData(mCalibFileDir + calibFName);
           calMetaData.setDataTakingContext(mDataTakingContext);
           calMetaData.type = "calib";
           calMetaData.priority = "low";
