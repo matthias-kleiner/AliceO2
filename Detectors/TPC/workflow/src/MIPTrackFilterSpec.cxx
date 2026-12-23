@@ -143,9 +143,9 @@ void MIPTrackFilterDevice::run(ProcessingContext& pc)
   o2::math_utils::Point3D<float> vertex = mVtx.getXYZ();
 
   if (useGlobalTracks) {
-    auto trackIndex = recoData.getPrimaryVertexMatchedTracks();                      // Global ID's for associated tracks
-    auto vtxRefs = recoData.getPrimaryVertexMatchedTrackRefs();                      // references from vertex to these track IDs
-    std::vector<GID::Source> selSrc{GID::ITSTPC, GID::ITSTPCTRD, GID::ITSTPCTRDTOF}; // for Instance
+    auto trackIndex = recoData.getPrimaryVertexMatchedTracks();                                      // Global ID's for associated tracks
+    auto vtxRefs = recoData.getPrimaryVertexMatchedTrackRefs();                                      // references from vertex to these track IDs
+    std::vector<GID::Source> selSrc{GID::ITSTPC, GID::ITSTPCTRD, GID::ITSTPCTOF, GID::ITSTPCTRDTOF}; // for Instance
     // LOGP(info, "Number of vertex tracks: {}", vtxRefs.size());
     const auto nv = (vtxRefs.size() > 0) ? vtxRefs.size() - 1 : 0; // note: the last entry groups the tracks which were not related to any vertex, to skip them, use vtxRefs.size()-1
 
