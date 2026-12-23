@@ -16,6 +16,7 @@
 
 #include "Framework/ConfigParamRegistry.h"
 #include "Framework/ControlService.h"
+#include "Framework/TimingInfo.h"
 #include "TPCReaderWorkflow/PublisherSpec.h"
 #include "Headers/DataHeader.h"
 #include "TPCBase/Sector.h"
@@ -170,6 +171,7 @@ DataProcessorSpec createPublisherSpec(PublisherConf const& config, bool propagat
       }
 
       bool eos = false;
+      const auto timeslice = static_cast<long>(pc.services().get<TimingInfo>().timeslice);
       auto const& sectors = processAttributes->sectors;
       for (auto const& sector : sectors) {
         auto& activeSectors = processAttributes->activeSectors;
@@ -181,8 +183,13 @@ DataProcessorSpec createPublisherSpec(PublisherConf const& config, bool propagat
         header.activeSectors = activeSectors;
         auto& r = *(readers[sector].get());
 
-        // increment the reader and invoke it for the processing context
-        if (r.next()) {
+        // The entry is given by the timeslice: with pipelining this device gets only a part of the timeslices and has to skip the entries of the others.
+        // getCount() is the number of entries selected so far
+        bool hasData = true;
+        while (hasData && r.getCount() <= timeslice) {
+          hasData = r.next();
+        }
+        if (hasData) {
           // there is data, run the reader
           r(pc, header);
         } else {
