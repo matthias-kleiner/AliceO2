@@ -130,6 +130,7 @@ class TPCRefitterSpec final : public Task
   gsl::span<const o2::MCCompLabel> mTPCTrkLabels;                     ///< input TPC Track MC labels
   std::unique_ptr<o2::gpu::GPUO2InterfaceRefit> mTPCRefitter;         ///< TPC refitter used for TPC tracks refit during the reconstruction
   std::vector<o2::InteractionTimeRecord> mIntRecs;
+  o2::InteractionRecord mStartIR; ///< start of the current TF
 
   void fillOccupancyVectors(o2::globaltracking::RecoContainer& recoData);
   bool processTPCTrack(o2::tpc::TrackTPC tr, o2::MCCompLabel lbl, o2::utils::TreeStreamRedirector* streamer, const o2::its::TrackITS* its = nullptr, const o2::dataformats::TrackTPCITS* itstpc = nullptr, bool outward = false, float time0custom = -1);
@@ -305,15 +306,16 @@ void TPCRefitterSpec::process(o2::globaltracking::RecoContainer& recoData)
   mTPCClusterIdxStruct = &recoData.inputsTPCclusters->clusterIndex;
   mTPCRefitterShMap = recoData.clusterShMapTPC;
   mTPCRefitterOccMap = recoData.occupancyMapTPC;
+  mStartIR = recoData.startIR;
 
   LOGP(info, "Processing TF {} with {} its, {} tpc, {} its-tpc tracks and {} comsmics", mTFCount, mITSTracksArray.size(), mTPCTracksArray.size(), mITSTPCTracksArray.size(), mCosmics.size());
-  if (mUseMC) { // extract MC tracks
-    const o2::steer::DigitizationContext* digCont = nullptr;
-    if (!mcReader.initFromDigitContext("collisioncontext.root")) {
-      throw std::invalid_argument("initialization of MCKinematicsReader failed");
+  if (mUseMC) {                      // extract MC tracks
+    if (!mcReader.isInitialized()) { // only once, a second initialization returns false
+      if (!mcReader.initFromDigitContext("collisioncontext.root")) {
+        throw std::invalid_argument("initialization of MCKinematicsReader failed");
+      }
+      mIntRecs = mcReader.getDigitizationContext()->getEventRecords();
     }
-    digCont = mcReader.getDigitizationContext();
-    mIntRecs = digCont->getEventRecords();
     mTPCTrkLabels = recoData.getTPCTracksMCLabels();
   }
 
@@ -357,7 +359,12 @@ void TPCRefitterSpec::process(o2::globaltracking::RecoContainer& recoData)
   }
 
   if ((mStudyType & StudyType::ITSTPC) == StudyType::ITSTPC) {
+    size_t nAfterburner = 0;
     for (const auto& tpcitsTrack : mITSTPCTracksArray) {
+      if (tpcitsTrack.getRefITS().getSource() != GTrackID::ITS) { // afterburner matches have no ITS track, their index refers to the ITSAB references
+        ++nAfterburner;
+        continue;
+      }
       const auto idxTPC = tpcitsTrack.getRefTPC().getIndex();
       const auto idxITS = tpcitsTrack.getRefITS().getIndex();
       if (idxITS >= mITSTracksArray.size()) {
@@ -368,6 +375,7 @@ void TPCRefitterSpec::process(o2::globaltracking::RecoContainer& recoData)
       }
       processTPCTrack(mTPCTracksArray[idxTPC], mUseMC ? mTPCTrkLabels[idxTPC] : o2::MCCompLabel{}, mDBGOutITSTPC.get(), &mITSTracksArray[idxITS], &tpcitsTrack);
     }
+    LOGP(info, "Skipped {} of {} ITS-TPC tracks from the afterburner, which have no ITS track", nAfterburner, mITSTPCTracksArray.size());
   }
 
   if (mCosmics.size() > 0) {
@@ -448,7 +456,7 @@ bool TPCRefitterSpec::processTPCTrack(o2::tpc::TrackTPC tr, o2::MCCompLabel lbl,
   }
   //=========================================================================
   // create refitted copy
-  auto trackRefit = [&tr, this](o2::track::TrackParCov& trc, float t, float chi2refit, bool outward = false) -> bool {
+  auto trackRefit = [&tr, this](o2::track::TrackParCov& trc, float t, float& chi2refit, bool outward = false) -> bool {
     int retVal = mUseGPUModel ? this->mTPCRefitter->RefitTrackAsGPU(trc, tr.getClusterRef(), t, &chi2refit, outward, true)
                               : this->mTPCRefitter->RefitTrackAsTrackParCov(trc, tr.getClusterRef(), t, &chi2refit, outward, true);
     if (retVal < 0) {
@@ -632,9 +640,9 @@ bool TPCRefitterSpec::processTPCTrack(o2::tpc::TrackTPC tr, o2::MCCompLabel lbl,
     if (!lbl.isValid() || !(mcTrack = mcReader.getTrack(lbl))) {
       return false;
     }
-    long bc = mIntRecs[lbl.getEventID()].toLong(); // bunch crossing of the interaction
-    float bcTB = bc / 8.;                          // the same in TPC timebins (drift time offset is in the fast transform T0)
-                                                   // create MC truth track in O2 format
+    long bc = mIntRecs[lbl.getEventID()].differenceInBC(mStartIR); // bunch crossing of the interaction from the start of the TF
+    float bcTB = bc / 8.;                                          // the same in TPC timebins (drift time offset is in the fast transform T0)
+                                                                   // create MC truth track in O2 format
     std::array<float, 3> xyz{(float)mcTrack->GetStartVertexCoordinatesX(), (float)mcTrack->GetStartVertexCoordinatesY(), (float)mcTrack->GetStartVertexCoordinatesZ()},
       pxyz{(float)mcTrack->GetStartVertexMomentumX(), (float)mcTrack->GetStartVertexMomentumY(), (float)mcTrack->GetStartVertexMomentumZ()};
     TParticlePDG* pPDG = TDatabasePDG::Instance()->GetParticle(mcTrack->GetPdgCode());
@@ -662,6 +670,7 @@ bool TPCRefitterSpec::processTPCTrack(o2::tpc::TrackTPC tr, o2::MCCompLabel lbl,
         dz = -dz;
       }
       //
+      clData = {};    // drop the clusters for the track time
       prepClus(bcTB); // clusters for MC time
       if (streamer) {
         (*streamer) << "tpcMC"
