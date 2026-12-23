@@ -356,15 +356,15 @@ struct TimeSeriesITSTPC {
   std::vector<float> vertexY_ITS_RMS;                ///< vertex y RMS selected with ITS cut 0.2<nContributorsITS/nContributors<0.8
   std::vector<float> vertexZ_ITS_RMS;                ///< vertex z RMS selected with ITS cut 0.2<nContributorsITS/nContributors<0.8
 
-  std::vector<float> nPrimVertices_ITSTPC;              ///< number of primary vertices with ITS-TPC cut (nContributorsITS + nContributorsITSTPC)<0.95
-  std::vector<float> nVertexContributors_ITSTPC_Median; ///< number of primary vertices with ITS-TPC cut (nContributorsITS + nContributorsITSTPC)<0.95
-  std::vector<float> nVertexContributors_ITSTPC_RMS;    ///< number of primary vertices with ITS-TPC cut (nContributorsITS + nContributorsITSTPC)<0.95
-  std::vector<float> vertexX_ITSTPC_Median;             ///< vertex x position with ITS-TPC cut (nContributorsITS + nContributorsITSTPC)<0.95
-  std::vector<float> vertexY_ITSTPC_Median;             ///< vertex y position with ITS-TPC cut (nContributorsITS + nContributorsITSTPC)<0.95
-  std::vector<float> vertexZ_ITSTPC_Median;             ///< vertex z position with ITS-TPC cut (nContributorsITS + nContributorsITSTPC)<0.95
-  std::vector<float> vertexX_ITSTPC_RMS;                ///< vertex x RMS with ITS-TPC cut (nContributorsITS + nContributorsITSTPC)<0.95
-  std::vector<float> vertexY_ITSTPC_RMS;                ///< vertex y RMS with ITS-TPC cut (nContributorsITS + nContributorsITSTPC)<0.95
-  std::vector<float> vertexZ_ITSTPC_RMS;                ///< vertex z RMS with ITS-TPC cut (nContributorsITS + nContributorsITSTPC)<0.95
+  std::vector<float> nPrimVertices_ITSTPC;              ///< number of primary vertices where more than 5% of the contributors are matched to TRD or TOF
+  std::vector<float> nVertexContributors_ITSTPC_Median; ///< number of primary vertices where more than 5% of the contributors are matched to TRD or TOF
+  std::vector<float> nVertexContributors_ITSTPC_RMS;    ///< number of primary vertices where more than 5% of the contributors are matched to TRD or TOF
+  std::vector<float> vertexX_ITSTPC_Median;             ///< vertex x position where more than 5% of the contributors are matched to TRD or TOF
+  std::vector<float> vertexY_ITSTPC_Median;             ///< vertex y position where more than 5% of the contributors are matched to TRD or TOF
+  std::vector<float> vertexZ_ITSTPC_Median;             ///< vertex z position where more than 5% of the contributors are matched to TRD or TOF
+  std::vector<float> vertexX_ITSTPC_RMS;                ///< vertex x RMS where more than 5% of the contributors are matched to TRD or TOF
+  std::vector<float> vertexY_ITSTPC_RMS;                ///< vertex y RMS where more than 5% of the contributors are matched to TRD or TOF
+  std::vector<float> vertexZ_ITSTPC_RMS;                ///< vertex z RMS where more than 5% of the contributors are matched to TRD or TOF
 
   std::vector<float> nITSTPCBasedPVContributors;   ///< number of ITS-TPC-based PV contributors (denominator for TRD matching fraction)
   std::vector<float> nITSTPCWithTRDPVContributors; ///< number of ITS-TPC-TRD PV contributors (numerator for TRD matching fraction)
