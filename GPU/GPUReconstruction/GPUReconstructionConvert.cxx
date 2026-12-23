@@ -826,6 +826,7 @@ void zsEncoderDenseLinkBased::decodePage(std::vector<o2::tpc::Digit>& outputBuff
   std::vector<uint8_t> tmpBuffer;
   bool extendFailure = false;
   uint32_t nOutput = 0;
+  uint32_t nSkipped = 0; // samples before the trigger
   int32_t minTimeBin = 0x7FFFFFFF, maxTimeBin = 0;
   for (uint32_t i = 0; i < decHDR->nTimebinHeaders; i++) {
     int32_t sizeLeftInPage = payloadEnd - decPagePtr;
@@ -897,6 +898,7 @@ void zsEncoderDenseLinkBased::decodePage(std::vector<o2::tpc::Digit>& outputBuff
     if (timeBin < 0 || nTotalSamples == 0) {
       if (timeBin < 0 && nTotalSamples > 0) {
         LOGP(debug, "zsEncoderDenseLinkBased::decodePage skipping digits (linkBC {} + orbit {} - firstOrbit {}) * maxBunch {} - triggerBC {} = {} < 0, nTotalSamples {}", linkBC, o2::raw::RDHUtils::getHeartBeatOrbit(*rdh), firstOrbit, o2::constants::lhc::LHCMaxBunches, triggerBC, timeBin, nTotalSamples);
+        nSkipped += nTotalSamples;
       }
       continue;
     }
@@ -946,8 +948,8 @@ void zsEncoderDenseLinkBased::decodePage(std::vector<o2::tpc::Digit>& outputBuff
   hdrMinTimeBin /= LHCBCPERTIMEBIN;
   int32_t hdrMaxTimeBin = hdrMinTimeBin + decHDR->nTimeBinSpan + ((decHDR->flags & TPCZSHDRV2::ZSFlags::nTimeBinSpanBit8) ? 256 : 0);
 
-  if (!extendFailure && nOutput != decHDR->nADCsamples) {
-    std::string msg = std::format("Number of decoded digits {} does not match value from MetaInfo {}", nOutput, decHDR->nADCsamples);
+  if (!extendFailure && nOutput + nSkipped != decHDR->nADCsamples) {
+    std::string msg = std::format("Number of decoded digits {} (+ {} skipped before the trigger) does not match value from MetaInfo {}", nOutput, nSkipped, decHDR->nADCsamples);
     amendPageErrorMessage(msg, rdh, decHDR, nullptr, nullptr, nOutput);
     throw std::runtime_error(msg);
   }
