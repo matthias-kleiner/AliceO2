@@ -105,7 +105,7 @@ class OccupancyFilterDevice : public o2::framework::Task
   void snapshot(DataAllocator& output, std::vector<Digit>& digits, int sector)
   {
     o2::tpc::TPCSectorHeader header{sector};
-    header.activeSectors = (0x1 << sector);
+    header.activeSectors = (uint64_t{0x1} << sector);
     output.snapshot(Output{gDataOriginTPC, "FILTERDIG", static_cast<SubSpecificationType>(sector), header}, digits);
   }
 };

@@ -125,7 +125,7 @@ uint64_t calib_processing_helper::processRawData(o2::framework::InputRecord& inp
       continue;
     }
 
-    activeSectors |= (0x1 << sector);
+    activeSectors |= (uint64_t{0x1} << sector);
 
     // ===| for debugging only |===
     // remove later

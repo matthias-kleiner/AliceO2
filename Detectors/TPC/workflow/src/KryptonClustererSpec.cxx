@@ -74,7 +74,7 @@ class KrBoxClusterFinderDevice : public o2::framework::Task
   void snapshotClusters(DataAllocator& output, const std::vector<o2::tpc::KrCluster>& clusters, int sector)
   {
     o2::tpc::TPCSectorHeader header{sector};
-    header.activeSectors = (0x1 << sector);
+    header.activeSectors = (uint64_t{0x1} << sector);
     output.snapshot(Output{gDataOriginTPC, "KRCLUSTERS", static_cast<SubSpecificationType>(sector), header}, clusters);
   }
 };

@@ -141,7 +141,7 @@ o2::framework::DataProcessorSpec getLinkZSToDigitsSpec(int channel, const std::s
         const int sampaMapping[10] = {0, 0, 1, 1, 2, 3, 3, 4, 4, 2};
         const int channelOffset[10] = {0, 16, 0, 16, 0, 0, 16, 0, 16, 16};
 
-        processAttributes->activeSectors |= (0x1 << sector);
+        processAttributes->activeSectors |= (uint64_t{0x1} << sector);
 
         LOGP(debug, "Specifier: {}/{}/{}", dh->dataOrigin, dh->dataDescription, dh->subSpecification);
         LOGP(debug, "Payload size: {}", payloadSize);
