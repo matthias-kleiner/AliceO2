@@ -68,12 +68,12 @@ class TPCIntegrateClusters : public Task
 
     // init only once
     if (mInitICCBuffer) {
-      const int slicesNew = static_cast<int>(mNSlicesTF * mHBScaling + 0.5);
+      const int slicesNew = std::max(1, static_cast<int>(mNSlicesTF * mHBScaling + 0.5));
       if (slicesNew != mNSlicesTF) {
         LOGP(info, "Adjusting number of slices to {}", slicesNew);
         mNSlicesTF = slicesNew;
       }
-      mNTSPerSlice = mContinuousMaxTimeBin / mNSlicesTF;
+      mNTSPerSlice = static_cast<float>(mContinuousMaxTimeBin) / mNSlicesTF; // not an integer, otherwise the end of the TF is lost
       mInitICCBuffer = false;
       if (!mProcess3D) {
         mBufferCurrents.resize(mNSlicesTF);
@@ -81,6 +81,9 @@ class TPCIntegrateClusters : public Task
         mBufferCurrents.resize(mNSlicesTF * Mapper::getNumberOfPadsPerSide());
       }
     }
+
+    // remove the currents of the previous TF
+    mBufferCurrents.reset();
 
     // loop over clusters and integrate
     for (int isector = 0; isector < constants::MAXSECTOR; ++isector) {
@@ -113,8 +116,9 @@ class TPCIntegrateClusters : public Task
               const int region = Mapper::REGION[irow];
               const unsigned int index = sliceInTF * Mapper::getNumberOfPadsPerSide() + (isector % SECTORSPERSIDE) * Mapper::getPadsInSector() + Mapper::GLOBALPADOFFSET[region] + Mapper::OFFSETCRUGLOBAL[irow] + pad;
 
-              if (index > mBufferCurrents.mIQMaxA.size()) {
+              if (index >= mBufferCurrents.mIQMaxA.size()) {
                 LOGP(warning, "Index {} is larger than max index {}", index, mBufferCurrents.mIQMaxA.size());
+                continue;
               }
 
               if (isector < SECTORSPERSIDE) {
@@ -153,7 +157,7 @@ class TPCIntegrateClusters : public Task
   std::shared_ptr<o2::base::GRPGeomRequest> mCCDBRequest; ///< info for CCDB request
   int mContinuousMaxTimeBin{-1};                          ///< max time bin of clusters
   bool mInitICCBuffer{true};                              ///< flag for initializing ICCs only once
-  int mNTSPerSlice{1};                                    ///< number of time stamps per slice
+  float mNTSPerSlice{1};                                  ///< number of time stamps per slice
   int mNBits = 32;                                        ///< number of bits used for rounding
 
   void sendOutput(ProcessingContext& pc)
