@@ -407,8 +407,8 @@ std::shared_ptr<const o2::tpc::CompressedClusters> GPUChainTracking::RunTPCClust
   auto holder = std::make_shared<Holder>();
   const o2::tpc::CompressedClusters c = *input;
   auto& f = holder->clusters = c;
-  std::vector<bool> rejectHits, rejectTracks, rejectTrackHits, rejectTrackHitsReduced;
-  const auto filter = [&holder](uint32_t n, const std::vector<bool>* reject, auto*&... ptrs) { // Replace the arrays of n entries by copies owned by the holder without the rejected entries
+  std::vector<uint8_t> rejectHits, rejectTracks, rejectTrackHits, rejectTrackHitsReduced;
+  const auto filter = [&holder](uint32_t n, const std::vector<uint8_t>* reject, auto*&... ptrs) { // Replace the arrays of n entries by copies owned by the holder without the rejected entries
     const auto filterOne = [&](auto*& ptr) {
       auto* out = (std::remove_reference_t<decltype(*ptr)>*)holder->buffers.emplace_back(new char[n * sizeof(*ptr)]).get();
       for (uint32_t i = 0, j = 0; i < n; i++) {
