@@ -9,6 +9,7 @@
 // granted to it by virtue of its status as an Intergovernmental Organization
 // or submit itself to any jurisdiction.
 
+#include <algorithm>
 #include <string>
 
 // root includes
@@ -45,7 +46,8 @@ bool Clusters::processCluster(const T& cluster, const o2::tpc::Sector sector, co
   const int nROC = row < 63 ? int(sector) : int(sector) + 36;
   const int rocRow = row < 63 ? row : row - 63;
 
-  const float pad = cluster.getPad();
+  // the position is a whole number at the centre of the pad
+  const int pad = std::clamp(static_cast<int>(cluster.getPad() + 0.5f), 0, mapper.getNumberOfPadsInRowROC(nROC, rocRow) - 1);
 
   size_t position = mapper.getPadNumber(mNClusters.getCalArray(nROC).getPadSubset(), mNClusters.getCalArray(nROC).getPadSubsetNumber(), rocRow, pad);
 

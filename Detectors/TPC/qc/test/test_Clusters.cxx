@@ -13,9 +13,46 @@
 #define BOOST_TEST_MAIN
 #define BOOST_TEST_DYN_LINK
 #include <boost/test/unit_test.hpp>
+#include "DataFormatsTPC/ClusterNative.h"
+#include "TPCBase/Mapper.h"
 #include "TPCQC/Clusters.h"
+#include <utility>
+#include <vector>
 
 BOOST_AUTO_TEST_CASE(ReadWriteROOTFile)
 {
   o2::tpc::qc::Clusters clusters;
+}
+
+namespace
+{
+o2::tpc::ClusterNative makeCluster(float pad)
+{
+  o2::tpc::ClusterNative cluster;
+  cluster.setTimeFlags(1000.f, 0);
+  cluster.setPad(pad);
+  cluster.setSigmaTime(0.5f);
+  cluster.setSigmaPad(0.5f);
+  cluster.qMax = 50;
+  cluster.qTotPacked = 200;
+  return cluster;
+}
+} // namespace
+
+// a cluster is counted on the pad whose centre is the nearest one, also at the edges of the row
+BOOST_AUTO_TEST_CASE(NearestPad)
+{
+  const auto& mapper = o2::tpc::Mapper::instance();
+  for (const int row : {10, 100}) { // one row in the IROC and one in the OROC
+    const int roc = row < 63 ? 0 : 36;
+    const int rocRow = row < 63 ? row : row - 63;
+    const int lastPad = mapper.getNumberOfPadsInRowROC(roc, rocRow) - 1;
+    const std::vector<std::pair<float, int>> positions{{0.f, 0}, {0.75f, 1}, {10.25f, 10}, {10.75f, 11}, {lastPad - 0.25f, lastPad}, {float(lastPad), lastPad}, {lastPad + 0.75f, lastPad}};
+    for (const auto& [position, pad] : positions) {
+      o2::tpc::qc::Clusters clusters;
+      BOOST_CHECK(clusters.processCluster(makeCluster(position), o2::tpc::Sector(0), row));
+      BOOST_CHECK_EQUAL(clusters.getNClusters().getCalArray(roc).getValue(rocRow, pad), 1.f);
+      BOOST_CHECK_EQUAL(clusters.getNClusters().getCalArray(roc).getSum(), 1.f);
+    }
+  }
 }
