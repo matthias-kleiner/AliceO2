@@ -128,9 +128,9 @@ void fillDistortionLookupMatrices(o2::tpc::SpaceCharge<DataT>& spaceChargeCalcFl
           }
 
           // store (residual) distortions in the matrices
-          matrixDistDr[iside](ir, iz, iphi) = distFlucdR;
-          matrixDistDrphi[iside](ir, iz, iphi) = distFlucdRPhi;
-          matrixDistDz[iside](ir, iz, iphi) = distFlucdZ;
+          matrixDistDr[iside](iz, ir, iphi) = distFlucdR;
+          matrixDistDrphi[iside](iz, ir, iphi) = distFlucdRPhi;
+          matrixDistDz[iside](iz, ir, iphi) = distFlucdZ;
         }
       }
     }
