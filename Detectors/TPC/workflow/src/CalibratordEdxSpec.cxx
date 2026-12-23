@@ -99,7 +99,10 @@ class CalibratordEdxDevice : public Task
       if (!fdEdxCustom || !fdEdxCustom->IsOpen() || fdEdxCustom->IsZombie()) {
         LOGP(error, "Could not open custom TimeGain file {}", mCustomdEdxFileName);
       } else {
-        const auto timeGain = fdEdxCustom->Get<o2::tpc::CalibdEdxCorrection>("CalibdEdxCorrection");
+        auto timeGain = fdEdxCustom->Get<o2::tpc::CalibdEdxCorrection>("CalibdEdxCorrection");
+        if (!timeGain) {
+          timeGain = fdEdxCustom->Get<o2::tpc::CalibdEdxCorrection>("ccdb_object");
+        }
         if (!timeGain) {
           LOGP(error, "Could not load 'CalibdEdxCorrection' from file {}", mCustomdEdxFileName);
         } else {
@@ -134,28 +137,11 @@ class CalibratordEdxDevice : public Task
     o2::base::TFIDInfoHelper::fillTFIDInfo(pc, mCalibrator->getCurrentTFInfo());
     o2::base::GRPGeomHelper::instance().checkUpdates(pc);
     checkUpdates(pc);
-    static bool slotLengthSet = false;
-    if (!slotLengthSet) {
-      // Important, otherwise the call to getSlotForTF below will be wrong, must be called after GRPGeomHelper update to get the correct TF length
-      mCalibrator->checkSlotLength();
-      slotLengthSet = true;
-    }
-
-    auto& slotTF = mCalibrator->getSlotForTF(mCalibrator->getCurrentTFInfo().tfCounter);
-    auto calib = slotTF.getContainer();
-    const auto stackID = StackID{0, GEMstack::IROCgem};
-    const auto calibInEnties = calib->getCalibrationInput().getEntries(stackID, ChargeType::Tot);
-    calib->setCalibrationInput(mTimeGain);
-    if (calibInEnties != mTimeGain.getEntries(stackID, ChargeType::Tot)) {
-      const auto meanParamTot = calib->getCalibrationInput().getMeanParams(ChargeType::Tot);
-      LOGP(info, "Updating TimeGain with {} dimensions and mean qTot Params {} for slot with TF range {} <=TF<= {}",
-           calib->getCalibrationInput().getDims(), utils::elementsToString(meanParamTot), slotTF.getTFStart(), slotTF.getTFEnd());
-    }
-
     const auto tracks = pc.inputs().get<gsl::span<tpc::TrackTPC>>("tracks");
     LOGP(detail, "Processing TF {} with {} tracks", mCalibrator->getCurrentTFInfo().tfCounter, tracks.size());
     mRunNumber = mCalibrator->getCurrentTFInfo().runNumber;
-    mCalibrator->process(tracks);
+    // the time gain used in the reconstruction is set in the container of the slot, after it is checked if the TF is accepted
+    mCalibrator->process(tracks, mTimeGain);
     sendOutput(pc.outputs());
 
     const auto& infoVec = mCalibrator->getTFinterval();

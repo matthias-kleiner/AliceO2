@@ -126,7 +126,7 @@ class CalibdEdxDevice : public Task
     // store run number and CCDB time only once
     if ((mTimeStampStart == 0) || (pc.services().get<o2::framework::TimingInfo>().timeslice == 0)) {
       mRunNumber = processing_helpers::getRunNumber(pc);
-      mTimeStampStart = processing_helpers::getTimeStamp(pc, o2::base::GRPGeomHelper::instance().getOrbitResetTimeMS());
+      mTimeStampStart = processing_helpers::getTimeStamp(pc, o2::base::GRPGeomHelper::instance().getOrbitResetTimeMUS()) / 1000; // us -> ms
       LOGP(info, "Setting start time stamp for writing to CCDB to {}", mTimeStampStart);
     }
   }

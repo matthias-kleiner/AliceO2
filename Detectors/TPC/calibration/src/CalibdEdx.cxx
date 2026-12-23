@@ -17,7 +17,9 @@
 #include <vector>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <gsl/span>
+#include <limits>
 #include <numeric>
 #include <string_view>
 #include <utility>
@@ -71,6 +73,8 @@ CalibdEdx::CalibdEdx(const CalibdEdx& other)
   mFitLowCutFactor = other.mFitLowCutFactor;
   mFitPasses = other.mFitPasses;
   mTFID = other.mTFID;
+  mSigmaUpper = other.mSigmaUpper;
+  mSigmaLower = other.mSigmaLower;
 
   mHist = other.mHist;
   mCalib = other.mCalib;
@@ -170,6 +174,17 @@ void CalibdEdx::fill(const gsl::span<const TrackTPC> tracks)
   for (const auto& track : tracks) {
     fill(track);
   }
+}
+
+void CalibdEdx::fill(const TFIDInfo& tfid, const gsl::span<const TrackTPC> tracks, const CalibdEdxCorrection& calibIn)
+{
+  const StackID stackID{0, GEMstack::IROCgem};
+  const bool isNew = mCalibIn.getEntries(stackID, ChargeType::Tot) != calibIn.getEntries(stackID, ChargeType::Tot);
+  mCalibIn = calibIn;
+  if (isNew) {
+    LOGP(info, "Updating TimeGain with {} dimensions and mean qTot Params {} at TF {}", mCalibIn.getDims(), utils::elementsToString(mCalibIn.getMeanParams(ChargeType::Tot)), tfid.tfCounter);
+  }
+  fill(tfid, tracks);
 }
 
 void CalibdEdx::merge(const CalibdEdx* other)
@@ -373,19 +388,20 @@ void CalibdEdx::fitHistGaus(TLinearFitter& fitter, CalibdEdxCorrection& corr, co
   auto start = timer::now();
   const bool projSectors = stackMean != nullptr;
   constexpr int sectors = SECTORSPERSIDE * SIDES;
-  for (int iSnp = 0; iSnp < mHist.axis(ax::Snp).size(); ++iSnp) {
-    const int iSecEnd = projSectors ? 1 : mHist.axis(ax::Sector).size();
-    for (int iSec = 0; iSec < iSecEnd; ++iSec) {
-      for (int iStack = 0; iStack < mHist.axis(ax::Stack).size(); ++iStack) {
-        for (int iCharge = 0; iCharge < mHist.axis(ax::Charge).size(); ++iCharge) {
+  const int iSecEnd = projSectors ? 1 : mHist.axis(ax::Sector).size();
+  for (int iSec = 0; iSec < iSecEnd; ++iSec) {
+    for (int iStack = 0; iStack < mHist.axis(ax::Stack).size(); ++iStack) {
+      for (int iCharge = 0; iCharge < mHist.axis(ax::Charge).size(); ++iCharge) {
 
-          fitter.ClearPoints();
-          StackID id{};
-          id.type = static_cast<GEMstack>(mHist.axis(ax::Stack).bin(iStack).center());
-          id.sector = static_cast<int>(mHist.axis(ax::Sector).bin(iSec).center());
-          const auto charge = static_cast<ChargeType>(mHist.axis(ax::Charge).bin(iCharge).center());
-          int entries = 0;
+        fitter.ClearPoints();
+        StackID id{};
+        id.type = static_cast<GEMstack>(mHist.axis(ax::Stack).bin(iStack).center());
+        id.sector = static_cast<int>(mHist.axis(ax::Sector).bin(iSec).center());
+        const auto charge = static_cast<ChargeType>(mHist.axis(ax::Charge).bin(iCharge).center());
+        int entries = 0;
 
+        // one fit with the points of all snp bins
+        for (int iSnp = 0; iSnp < mHist.axis(ax::Snp).size(); ++iSnp) {
           for (int iTgl = 0; iTgl < mHist.axis(ax::Tgl).size(); ++iTgl) {
             // calculate sigma vs tgl in first iteration
             // apply cut in n sigma in second iteration
@@ -490,39 +506,39 @@ void CalibdEdx::fitHistGaus(TLinearFitter& fitter, CalibdEdxCorrection& corr, co
               }
             }
           }
+        }
 
-          const int fitStatus = fitter.Eval();
-          if (fitStatus > 0) {
-            LOGP(warning, "Fit failed");
-            continue;
-          }
+        const int fitStatus = fitter.Eval();
+        if (fitStatus > 0) {
+          LOGP(warning, "Fit failed");
+          continue;
+        }
 
-          const auto paramSize = CalibdEdxCorrection::ParamSize;
-          float params[paramSize] = {0};
-          for (int param = 0; param < fitter.GetNumberFreeParameters(); ++param) {
-            params[param] = fitter.GetParameter(param);
-          }
+        const auto paramSize = CalibdEdxCorrection::ParamSize;
+        float params[paramSize] = {0};
+        for (int param = 0; param < fitter.GetNumberFreeParameters(); ++param) {
+          params[param] = fitter.GetParameter(param);
+        }
 
-          // with a projected hist, copy the fit to every sector
-          if (projSectors) {
-            for (int i = 0; i < sectors; ++i) {
-              id.sector = i;
-              const float mean = stackMean->getCorrection(id, charge);
+        // with a projected hist, copy the fit to every sector
+        if (projSectors) {
+          for (int i = 0; i < sectors; ++i) {
+            id.sector = i;
+            const float mean = stackMean->getCorrection(id, charge);
 
-              // rescale the params to get the true correction
-              float scaledParams[paramSize];
-              for (int i = 0; i < paramSize; ++i) {
-                scaledParams[i] = params[i] * mean;
-              }
-              corr.setParams(id, charge, scaledParams);
-              corr.setChi2(id, charge, fitter.GetChisquare());
-              corr.setEntries(id, charge, entries);
+            // rescale the params to get the true correction
+            float scaledParams[paramSize];
+            for (int i = 0; i < paramSize; ++i) {
+              scaledParams[i] = params[i] * mean;
             }
-          } else {
-            corr.setParams(id, charge, params);
+            corr.setParams(id, charge, scaledParams);
             corr.setChi2(id, charge, fitter.GetChisquare());
             corr.setEntries(id, charge, entries);
           }
+        } else {
+          corr.setParams(id, charge, params);
+          corr.setChi2(id, charge, fitter.GetChisquare());
+          corr.setEntries(id, charge, entries);
         }
       }
     }
@@ -582,18 +598,87 @@ void CalibdEdx::finalize(const bool useGausFits, const bool averageSectors)
       fitHistGaus(fitter, mCalib, &meanCorr);
     }
   }
+
+  fillMissingStacks();
+}
+
+std::vector<int> CalibdEdx::getStackEntries() const
+{
+  // sum over the dEdx and track-param bins to get the number of entries per stack and charge
+  auto projection = bh::algorithm::project(mHist, std::vector<int>{Axis::Sector, Axis::Stack, Axis::Charge});
+  std::vector<int> entries(CalibdEdxCorrection::FitSize);
+  for (auto&& entry : bh::indexed(projection)) {
+    const StackID id{static_cast<int>(entry.bin(0).center()), static_cast<GEMstack>(entry.bin(1).center())};
+    entries[stackChargeIndex(id, static_cast<ChargeType>(entry.bin(2).center()))] = static_cast<int>(*entry);
+  }
+  return entries;
+}
+
+float CalibdEdx::getMinEntriesWithData(std::vector<int> stackEntries)
+{
+  auto median = stackEntries.begin() + stackEntries.size() / 2;
+  std::nth_element(stackEntries.begin(), median, stackEntries.end());
+  return (*median < MinMedianWithoutData) ? 0.f : MinFractionOfMedian * *median;
 }
 
 int CalibdEdx::minStackEntries() const
 {
-  // sum over the dEdx and track-param bins to get the number of entries per stack and charge
-  auto projection = bh::algorithm::project(mHist, std::vector<int>{Axis::Sector, Axis::Stack, Axis::Charge});
-  auto dEdxCounts = bh::indexed(projection);
-  // find the stack with the least number of entries
-  // use explicit int comparator to avoid ambiguous operator< between accessor and unlimited_storage::reference (boost/clang issue)
-  auto min_it = std::min_element(dEdxCounts.begin(), dEdxCounts.end(),
-                                 [](const auto& a, const auto& b) { return static_cast<int>(*a) < static_cast<int>(*b); });
-  return *min_it;
+  // find the stack with the least number of entries, without the stacks which have no data
+  const auto entries = getStackEntries();
+  const float minWithData = getMinEntriesWithData(entries);
+  int minEntries = std::numeric_limits<int>::max();
+  for (const int n : entries) {
+    if (n >= minWithData) {
+      minEntries = std::min(minEntries, n);
+    }
+  }
+  return minEntries;
+}
+
+void CalibdEdx::fillMissingStacks()
+{
+  constexpr int sectors = SECTORSPERSIDE * SIDES;
+  const auto entries = getStackEntries();
+  const float minWithData = getMinEntriesWithData(entries);
+
+  for (const auto charge : {ChargeType::Max, ChargeType::Tot}) {
+    for (const auto type : {IROCgem, OROC1gem, OROC2gem, OROC3gem}) {
+      std::vector<int> missing;
+      std::array<float, CalibdEdxCorrection::ParamSize> mean{};
+      for (int sector = 0; sector < sectors; ++sector) {
+        const StackID id{sector, type};
+        // the correction is a divisor in the reconstruction: it has to be positive in the range of the tracks
+        bool isValid = entries[stackChargeIndex(id, charge)] >= std::max(1.f, minWithData);
+        for (const float tgl : {0.f, 0.5f * conf_dedx_corr::TglScale[type], conf_dedx_corr::TglScale[type]}) {
+          const float corr = mCalib.getCorrection(id, charge, tgl);
+          isValid = isValid && std::isfinite(corr) && corr > 0;
+        }
+        if (!isValid) {
+          missing.emplace_back(sector);
+          continue;
+        }
+        const float* params = mCalib.getParams(id, charge);
+        std::transform(mean.begin(), mean.end(), params, mean.begin(), std::plus<>());
+      }
+      if (missing.empty()) {
+        continue;
+      }
+      const int nValid = sectors - static_cast<int>(missing.size());
+      if (nValid == 0) {
+        mean.fill(0.f);
+        mean[0] = 1.f; // nothing known for this stack type: no correction
+      } else {
+        std::for_each(mean.begin(), mean.end(), [nValid](auto& val) { val /= nValid; });
+      }
+      for (const int sector : missing) {
+        const StackID id{sector, type};
+        LOGP(warning, "No valid fit for sector {}, GEM stack {}, charge type {} with {} entries: using the average of the {} other sectors", sector, static_cast<int>(type), static_cast<int>(charge), entries[stackChargeIndex(id, charge)], nValid);
+        mCalib.setParams(id, charge, mean.data());
+        mCalib.setChi2(id, charge, 0.f);
+        mCalib.setEntries(id, charge, 0);
+      }
+    }
+  }
 }
 
 bool CalibdEdx::hasEnoughData(float minEntries) const

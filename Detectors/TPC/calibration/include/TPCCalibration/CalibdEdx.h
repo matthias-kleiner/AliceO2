@@ -121,6 +121,9 @@ class CalibdEdx
   }
   void fill(const TFIDInfo& tfid, const std::vector<TrackTPC>& tracks) { fill(tfid, gsl::span(tracks)); }
 
+  /// Fill histograms, setting first the calibration which was used in the reconstruction of these tracks
+  void fill(const TFIDInfo& tfid, const gsl::span<const TrackTPC> tracks, const CalibdEdxCorrection& calibIn);
+
   const TFIDInfo& getTFID() const { return mTFID; }
 
   /// Add counts from another container.
@@ -144,11 +147,12 @@ class CalibdEdx
   void setCalibrationInput(const CalibdEdxCorrection& calib) { mCalibIn = calib; }
   const CalibdEdxCorrection& getCalibrationInput() const { return mCalibIn; }
 
-  /// Return the number of hist entries of the gem stack with less statistics
+  /// Return the number of hist entries of the gem stack with less statistics.
+  /// Stacks without data (e.g. switched off), are not considered
   int minStackEntries() const;
 
   /// \brief Check if there are enough data to compute the calibration.
-  /// \return false if any of the GEM stacks has less entries than minEntries
+  /// \return false if any of the GEM stacks with data has less entries than minEntries
   bool hasEnoughData(float minEntries) const;
 
   /// Find the sector of a track at a given GEM stack type.
@@ -172,7 +176,9 @@ class CalibdEdx
   /// \return if debug output is enabled
   bool hasDebugOutput() const { return static_cast<bool>(mDebugOutputStreamer); }
 
-  constexpr static float MipScale = 1.0 / 50.0; ///< Inverse of target dE/dx value for MIPs
+  constexpr static float MipScale = 1.0 / 50.0;      ///< Inverse of target dE/dx value for MIPs
+  constexpr static float MinFractionOfMedian = 0.1f; ///< GEM stacks with less entries than this fraction of the median of all stacks are treated as stacks without data
+  constexpr static int MinMedianWithoutData = 100;   ///< minimum median of the entries of all stacks to identify stacks without data: with less entries an empty stack can be a fluctuation
 
   constexpr static float scaleTgl(float tgl, GEMstack rocType) { return tgl / conf_dedx_corr::TglScale[rocType]; }
   constexpr static float recoverTgl(float scaledTgl, GEMstack rocType) { return scaledTgl * conf_dedx_corr::TglScale[rocType]; }
@@ -212,6 +218,16 @@ class CalibdEdx
   std::unique_ptr<o2::utils::TreeStreamRedirector> mDebugOutputStreamer; ///<! Debug output streamer
 
   THnF* getTHnF() const;
+
+  /// \return number of entries for each stack and charge type, index as in stackChargeIndex()
+  std::vector<int> getStackEntries() const;
+  static int stackChargeIndex(const StackID& id, ChargeType charge) { return id.getIndex() + charge * SECTORSPERSIDE * SIDES * GEMSTACKSPERSECTOR; }
+
+  /// \return minimum number of entries of a stack to be treated as a stack with data, 0 if there are not enough entries to decide
+  static float getMinEntriesWithData(std::vector<int> stackEntries);
+
+  /// set the correction of stacks without data or without a valid fit to the average of the other sectors for the same stack type and charge
+  void fillMissingStacks();
 
   /// make fits of dEdx as a function of tgl and perform the calibration fit
   void fitHistGaus(TLinearFitter& fitter, CalibdEdxCorrection& corr, const CalibdEdxCorrection* stackMean = nullptr);
