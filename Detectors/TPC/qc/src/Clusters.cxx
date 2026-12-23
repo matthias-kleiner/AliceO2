@@ -182,6 +182,7 @@ void Clusters::merge(Clusters& clusters)
   mSigmaTime += clusters.mSigmaTime;
   mSigmaPad += clusters.mSigmaPad;
   mTimeBin += clusters.mTimeBin;
+  mProcessedTFs += clusters.mProcessedTFs;
 
   if (isThisNormalized) {
     normalize();

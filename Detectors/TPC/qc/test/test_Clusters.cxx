@@ -56,3 +56,30 @@ BOOST_AUTO_TEST_CASE(NearestPad)
     }
   }
 }
+
+// the occupancy does not change if objects with the same content are merged
+BOOST_AUTO_TEST_CASE(MergeProcessedTFs)
+{
+  auto fill = [](o2::tpc::qc::Clusters& clusters, int nTFs) {
+    for (int tf = 0; tf < nTFs; ++tf) {
+      for (int i = 0; i < 100; ++i) {
+        clusters.processCluster(makeCluster(10.f), o2::tpc::Sector(0), 10);
+      }
+      clusters.endTF();
+    }
+  };
+  auto getOccupancy = [](o2::tpc::qc::Clusters& clusters) { return clusters.getOccupancy().getCalArray(0).getValue(10, 10); };
+
+  o2::tpc::qc::Clusters first;
+  o2::tpc::qc::Clusters second;
+  fill(first, 1);
+  fill(second, 3);
+  const float occupancy = getOccupancy(first);
+  BOOST_CHECK_GT(occupancy, 0.f);
+
+  second.normalize(); // as it is published
+  first.merge(second);
+  BOOST_CHECK_EQUAL(first.getProcessedTFs(), 4);
+  BOOST_CHECK_EQUAL(second.getProcessedTFs(), 3);
+  BOOST_CHECK_CLOSE(getOccupancy(first), occupancy, 1e-3);
+}
