@@ -33,6 +33,7 @@
 #include "MathUtils/Utils.h"
 #include "ReconstructionDataFormats/TrackTPCITS.h"
 #include "ReconstructionDataFormats/PrimaryVertex.h"
+#include "ReconstructionDataFormats/DCA.h"
 #include "ReconstructionDataFormats/VtxTrackIndex.h"
 #include "ReconstructionDataFormats/VtxTrackRef.h"
 #include "TPCBase/ParameterElectronics.h"
@@ -447,6 +448,10 @@ class TPCTimeSeries : public Task
         mAvgCDCAr[i][type].clear();
         mAvgADCAz[i][type].clear();
         mAvgCDCAz[i][type].clear();
+        mAvgADCAr[i][type].setUseWeights(true);
+        mAvgCDCAr[i][type].setUseWeights(true);
+        mAvgADCAz[i][type].setUseWeights(true);
+        mAvgCDCAz[i][type].setUseWeights(true);
       }
       for (int type = 0; type < mMIPdEdxRatioQMaxA[i].size(); ++type) {
         mMIPdEdxRatioQMaxA[i][type].clear();
@@ -814,52 +819,52 @@ class TPCTimeSeries : public Task
             }
 
             float dedxNormQMax = val.dedxValsqMax[i].dedxNorm;
-            if (dedxNormQMax > 0) {
+            if (dedxNormQMax != NoLogdEdx) {
               mAvgmdEdxRatioQMax[bin][0].addValue(dedxNormQMax);
             }
 
             float dedxNormQTot = val.dedxValsqTot[i].dedxNorm;
-            if (dedxNormQTot > 0) {
+            if (dedxNormQTot != NoLogdEdx) {
               mAvgmdEdxRatioQTot[bin][0].addValue(dedxNormQTot);
             }
 
             float dedxIROCQMax = val.dedxValsqMax[i].dedxIROC;
-            if (dedxIROCQMax > 0) {
+            if (dedxIROCQMax != NoLogdEdx) {
               mAvgmdEdxRatioQMax[bin][1].addValue(dedxIROCQMax);
             }
 
             float dedxIROCQTot = val.dedxValsqTot[i].dedxIROC;
-            if (dedxIROCQTot > 0) {
+            if (dedxIROCQTot != NoLogdEdx) {
               mAvgmdEdxRatioQTot[bin][1].addValue(dedxIROCQTot);
             }
 
             float dedxOROC1QMax = val.dedxValsqMax[i].dedxOROC1;
-            if (dedxOROC1QMax > 0) {
+            if (dedxOROC1QMax != NoLogdEdx) {
               mAvgmdEdxRatioQMax[bin][2].addValue(dedxOROC1QMax);
             }
 
             float dedxOROC1QTot = val.dedxValsqTot[i].dedxOROC1;
-            if (dedxOROC1QTot > 0) {
+            if (dedxOROC1QTot != NoLogdEdx) {
               mAvgmdEdxRatioQTot[bin][2].addValue(dedxOROC1QTot);
             }
 
             float dedxOROC2QMax = val.dedxValsqMax[i].dedxOROC2;
-            if (dedxOROC2QMax > 0) {
+            if (dedxOROC2QMax != NoLogdEdx) {
               mAvgmdEdxRatioQMax[bin][3].addValue(dedxOROC2QMax);
             }
 
             float dedxOROC2QTot = val.dedxValsqTot[i].dedxOROC2;
-            if (dedxOROC2QTot > 0) {
+            if (dedxOROC2QTot != NoLogdEdx) {
               mAvgmdEdxRatioQTot[bin][3].addValue(dedxOROC2QTot);
             }
 
             float dedxOROC3QMax = val.dedxValsqMax[i].dedxOROC3;
-            if (dedxOROC3QMax > 0) {
+            if (dedxOROC3QMax != NoLogdEdx) {
               mAvgmdEdxRatioQMax[bin][4].addValue(dedxOROC3QMax);
             }
 
             float dedxOROC3QTot = val.dedxValsqTot[i].dedxOROC3;
-            if (dedxOROC3QTot > 0) {
+            if (dedxOROC3QTot != NoLogdEdx) {
               mAvgmdEdxRatioQTot[bin][4].addValue(dedxOROC3QTot);
             }
 
@@ -1016,13 +1021,15 @@ class TPCTimeSeries : public Task
   }
 
  private:
+  static constexpr float NoLogdEdx = -999; ///< no valid log(dE/dx ratio): the logarithms are signed, 0 and negative values are valid
+
   /// buffer struct for multithreading
   struct ValsdEdx {
-    float dedxNorm = 0;
-    float dedxIROC = 0;
-    float dedxOROC1 = 0;
-    float dedxOROC2 = 0;
-    float dedxOROC3 = 0;
+    float dedxNorm = NoLogdEdx;
+    float dedxIROC = NoLogdEdx;
+    float dedxOROC1 = NoLogdEdx;
+    float dedxOROC2 = NoLogdEdx;
+    float dedxOROC3 = NoLogdEdx;
   };
 
   struct FillVals {
@@ -1294,7 +1301,7 @@ class TPCTimeSeries : public Task
     auto propagator = o2::base::Propagator::Instance();
 
     // propagate track to DCA
-    std::array<float, 2> dca;
+    o2::dataformats::DCA dca;
     const o2::math_utils::Point3D<float> refPoint{0, 0, 0};
 
     // coarse propagation
@@ -1303,7 +1310,8 @@ class TPCTimeSeries : public Task
     }
 
     // fine propagation with Bz only
-    if (!propagator->propagateToDCA(refPoint, track, propagator->getNominalBz(), mFineStep, mMatType, &dca)) {
+    // with the vertex type as reference also the covariance is propagated, with a point only the parameters
+    if (!propagator->propagateToDCA(o2::dataformats::VertexBase{refPoint, {}}, track, propagator->getNominalBz(), mFineStep, mMatType, &dca)) {
       return;
     }
 
@@ -1399,11 +1407,12 @@ class TPCTimeSeries : public Task
     }
     sigmaY2 = track.getSigmaY2();
     sigmaZ2 = track.getSigmaZ2();
+    const bool hasEntry = isGoodTrack && (trackFull.hasCSideClustersOnly() || trackFull.hasASideClustersOnly()); // only these tracks are added to the buffer
     if (isGoodTrack) {
       if (trackFull.hasCSideClustersOnly()) {
-        mBufferVals[iThread].front().emplace_back(Side::C, tglBin, phiBin, qPtBin, multBin, dca[0], dcaZFromDeltaTime, dcarW, dedxRatioqTot, dedxRatioqMax, sqrtChi2TPC, nClTPC, gID, chi2Match, hasITSTPC, nClITS, chi2ITS, dedxQTotVars, dedxQMaxVars, sigmaY2, sigmaZ2);
+        mBufferVals[iThread].front().emplace_back(Side::C, tglBin, phiBin, qPtBin, multBin, dca.getY(), dcaZFromDeltaTime, dcarW, dedxRatioqTot, dedxRatioqMax, sqrtChi2TPC, nClTPC, gID, chi2Match, hasITSTPC, nClITS, chi2ITS, dedxQTotVars, dedxQMaxVars, sigmaY2, sigmaZ2);
       } else if (trackFull.hasASideClustersOnly()) {
-        mBufferVals[iThread].front().emplace_back(Side::A, tglBin, phiBin, qPtBin, multBin, dca[0], dcaZFromDeltaTime, dcarW, dedxRatioqTot, dedxRatioqMax, sqrtChi2TPC, nClTPC, gID, chi2Match, hasITSTPC, nClITS, chi2ITS, dedxQTotVars, dedxQMaxVars, sigmaY2, sigmaZ2);
+        mBufferVals[iThread].front().emplace_back(Side::A, tglBin, phiBin, qPtBin, multBin, dca.getY(), dcaZFromDeltaTime, dcarW, dedxRatioqTot, dedxRatioqMax, sqrtChi2TPC, nClTPC, gID, chi2Match, hasITSTPC, nClITS, chi2ITS, dedxQTotVars, dedxQMaxVars, sigmaY2, sigmaZ2);
       }
     }
 
@@ -1454,7 +1463,9 @@ class TPCTimeSeries : public Task
                 deltaP2 = track.getParam(2) - trackITS.getParam(2);
                 deltaP3 = track.getParam(3) - trackITS.getParam(3);
                 deltaP4 = track.getParam(4) - trackITS.getParam(4);
-                mBufferVals[iThread].front().setDeltaParam(deltaP2, deltaP3, deltaP4);
+                if (hasEntry) { // the last entry of the buffer is the one of this track
+                  mBufferVals[iThread].front().setDeltaParam(deltaP2, deltaP3, deltaP4);
+                }
               }
             }
           } else {
@@ -1686,8 +1697,7 @@ class TPCTimeSeries : public Task
         const bool contributeToVertex = (idxITSTPC.back() != -1);
         if (hasITSTPC && contributeToVertex) {
           o2::track::TrackParCov trackITSTPCTmp = tracksITSTPC[idxITSTPC.front()];
-          std::array<float, 2> dcaITSTPCTmp{-1, -1};
-          if (propagator->propagateToDCA(vertex.getXYZ(), trackITSTPCTmp, propagator->getNominalBz(), mFineStep, mMatType, &dcaITSTPCTmp)) {
+          if (propagator->propagateToDCA(vertex, trackITSTPCTmp, propagator->getNominalBz(), mFineStep, mMatType)) { // propagates also the covariance
             o2::track::TrackParCov trackTPC = tracksTPC[iTrk];
             if (trackTPC.rotate(trackITSTPCTmp.getAlpha()) && propagator->propagateTo(trackTPC, trackITSTPCTmp.getX(), false, mMaxSnp, mFineStep, mMatType)) {
               // store covariance of TPC track at vertex
@@ -1740,8 +1750,8 @@ class TPCTimeSeries : public Task
                             << "weight=" << weight
                             << "weight_ITSTPC=" << weightITSTPC
                             << "dcar_tpc_vertex=" << dcaTPCAtVertex
-                            << "dcar_tpc=" << dca[0]
-                            << "dcaz_tpc=" << dca[1]
+                            << "dcar_tpc=" << dca.getY()
+                            << "dcaz_tpc=" << dca.getZ()
                             << "dcar_itstpc=" << dcaITSTPC[0]
                             << "dcaz_itstpc=" << dcaITSTPC[1]
                             << "dcarW=" << dcarW
@@ -2123,7 +2133,8 @@ class TPCTimeSeries : public Task
     if (sizeQ >= (nBinsQ + 3)) {
       for (int iq = 0; iq < nBinsQ; ++iq) {
         const float quantile = (iq + 1) / static_cast<float>(nBinsQ);
-        const float val = avg.getQuantile(quantile, 1);
+        // with few vertices the median unbiased quantile is extrapolated below the smallest value (quantile 0)
+        const float val = avg.getValues().empty() ? 0 : std::max(avg.getQuantile(quantile, 1), avg.getQuantile(0, 0));
         mBufferDCA.nVertexContributors_Quantiles[iq] = val * val;
       }
       const float tr0 = avg.getTrunctedMean(0.05, 0.95);
@@ -2145,17 +2156,17 @@ class TPCTimeSeries : public Task
   {
     const float dedx = useQMax ? track.getdEdx().dEdxMaxTPC : track.getdEdx().dEdxTotTPC;
     const float dedxRatioNorm = mPID.getExpectedSignal(track, o2::track::PID::ID(o2::track::PID::Pion)) / dedx;
-    float dedxNorm = (dedxRatioNorm > 0) ? std::log(mPID.getExpectedSignal(track, o2::track::PID::ID(o2::track::PID::Pion)) / dedx) : -1;
+    float dedxNorm = (dedxRatioNorm > 0) ? std::log(mPID.getExpectedSignal(track, o2::track::PID::ID(o2::track::PID::Pion)) / dedx) : NoLogdEdx;
     // restrict to specified range
     if (std::abs(dedxNorm) > mMaxdEdxRatio) {
-      dedxNorm = -1;
+      dedxNorm = NoLogdEdx;
     }
 
     // get log(dedxRegion / dedx)
-    float dedxIROC = -1;
-    float dedxOROC1 = -1;
-    float dedxOROC2 = -1;
-    float dedxOROC3 = -1;
+    float dedxIROC = NoLogdEdx;
+    float dedxOROC1 = NoLogdEdx;
+    float dedxOROC2 = NoLogdEdx;
+    float dedxOROC3 = NoLogdEdx;
     if (dedx > 0) {
       dedxIROC = useQMax ? track.getdEdx().dEdxMaxIROC : track.getdEdx().dEdxTotIROC;
       dedxOROC1 = useQMax ? track.getdEdx().dEdxMaxOROC1 : track.getdEdx().dEdxTotOROC1;
@@ -2165,23 +2176,23 @@ class TPCTimeSeries : public Task
       dedxOROC1 /= dedx;
       dedxOROC2 /= dedx;
       dedxOROC3 /= dedx;
-      dedxIROC = (dedxIROC > 0) ? std::log(dedxIROC) : -1;
-      dedxOROC1 = (dedxOROC1 > 0) ? std::log(dedxOROC1) : -1;
-      dedxOROC2 = (dedxOROC2 > 0) ? std::log(dedxOROC2) : -1;
-      dedxOROC3 = (dedxOROC3 > 0) ? std::log(dedxOROC3) : -1;
+      dedxIROC = (dedxIROC > 0) ? std::log(dedxIROC) : NoLogdEdx;
+      dedxOROC1 = (dedxOROC1 > 0) ? std::log(dedxOROC1) : NoLogdEdx;
+      dedxOROC2 = (dedxOROC2 > 0) ? std::log(dedxOROC2) : NoLogdEdx;
+      dedxOROC3 = (dedxOROC3 > 0) ? std::log(dedxOROC3) : NoLogdEdx;
 
       // restrict to specified range
       if (std::abs(dedxIROC) > mMaxdEdxRegionRatio) {
-        dedxIROC = -1;
+        dedxIROC = NoLogdEdx;
       }
       if (std::abs(dedxOROC1) > mMaxdEdxRegionRatio) {
-        dedxOROC1 = -1;
+        dedxOROC1 = NoLogdEdx;
       }
       if (std::abs(dedxOROC2) > mMaxdEdxRegionRatio) {
-        dedxOROC2 = -1;
+        dedxOROC2 = NoLogdEdx;
       }
       if (std::abs(dedxOROC3) > mMaxdEdxRegionRatio) {
-        dedxOROC3 = -1;
+        dedxOROC3 = NoLogdEdx;
       }
     }
     return ValsdEdx{dedxNorm, dedxIROC, dedxOROC1, dedxOROC2, dedxOROC3};
