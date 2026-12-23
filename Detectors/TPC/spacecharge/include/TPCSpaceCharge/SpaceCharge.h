@@ -382,6 +382,7 @@ class SpaceCharge
 
   /// step 5: calculate global distortions using the global corrections (FAST)
   /// \param globCorr interpolator for global corrections
+  /// Vertices without convergence are repeated with smaller steps. The number of vertices which still fail is printed.
   /// \param maxIter maximum iterations per global distortion
   /// \param approachZ when the difference between the desired z coordinate and the position of the global correction is deltaZ, approach the desired z coordinate by deltaZ * \p approachZ.
   /// \param approachR when the difference between the desired r coordinate and the position of the global correction is deltaR, approach the desired r coordinate by deltaR * \p approachR.
@@ -1373,6 +1374,23 @@ class SpaceCharge
 
   /// \return returns maximum r coordinate up to distortions and corrections are being calculated
   DataT getRMaxSim(const Side side) const { return getRMax(side) + 2 * getGridSpacingR(side); }
+
+  /// status of the iterative inversion of the global corrections (distortions) for one vertex
+  enum class InversionStatus {
+    Converged,    ///< the solution was found
+    NotConverged, ///< maximum number of iterations reached
+    Outside       ///< the iteration left the volume
+  };
+  static constexpr DataT INVERSIONSMALLSTEP{0.4}; ///< step size (relative to the normal one) of the second try, for vertices where the inversion failed with the normal steps
+
+  /// \return returns whether the z position is on the other side of the central electrode by more than maxZBehindCE (>= 0)
+  bool isBehindCE(const DataT z, const Side side, const DataT maxZBehindCE) const { return (maxZBehindCE > 0) ? (getSign(side) * z < -maxZBehindCE) : (getSide(z) != side); }
+
+  /// \return returns how far the second try of the inversion can go behind the central electrode, where the maps are extrapolated (one z bin): vertices next to the electrode can have their solution there
+  DataT getMaxZBehindCE(const Side side) const { return std::abs(getGridSpacingZ(side)); }
+
+  /// print the number of vertices for which the inversion of the global corrections (distortions) failed
+  void reportInversion(const unsigned long nNotConverged, const unsigned long nOutside, const Type type, const Side side) const;
 
   std::string getSideName(const Side side) const { return side == Side::A ? "A" : "C"; }
 

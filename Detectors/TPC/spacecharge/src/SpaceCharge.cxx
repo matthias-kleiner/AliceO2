@@ -805,7 +805,9 @@ void SpaceCharge<DataT>::calcGlobalDistCorrIterative(const DistCorrInterpolator<
   const bool useScaling = scSCale && (scale != 0);
   const DistCorrInterpolator<DataT>* scSCaleInterpolator = useScaling ? ((type == Type::Distortions) ? &scSCale->mInterpolatorGlobalCorr[side] : &scSCale->mInterpolatorGlobalDist[side]) : nullptr;
 
-#pragma omp parallel for num_threads(sNThreads)
+  unsigned long nNotConverged = 0;
+  unsigned long nOutside = 0;
+#pragma omp parallel for num_threads(sNThreads) reduction(+ : nNotConverged, nOutside)
   for (unsigned int iPhi = 0; iPhi < mParamGrid.NPhiVertices; ++iPhi) {
     const DataT phi = getPhiVertex(iPhi, side);
     for (unsigned int iR = 0; iR < mParamGrid.NRVertices; ++iR) {
@@ -820,82 +822,109 @@ void SpaceCharge<DataT>::calcGlobalDistCorrIterative(const DistCorrInterpolator<
         // 1. calculate difference from nearest point to query point with stepwidth factor x
         // and approach the new point
         //
-        DataT stepR = 0;
-        DataT stepZ = 0;
-        DataT stepPhi = 0;
+        struct Result {
+          DataT corrdR = 0;                                       // interpolated global correction
+          DataT corrdRPhi = 0;                                    // interpolated global correction
+          DataT corrdZ = 0;                                       // interpolated global correction
+          DataT distance = std::numeric_limits<DataT>::max();     // distance of the last corrected position to the vertex
+          InversionStatus status = InversionStatus::NotConverged; // status of the iteration
+        };
+        const auto iterate = [&](const DataT stepFactor, const int nIter, const DataT maxZBehindCE) {
+          Result res;
+          DataT stepR = 0;
+          DataT stepZ = 0;
+          DataT stepPhi = 0;
 
-        // needed to check for convergence
-        DataT lastCorrdR = std::numeric_limits<DataT>::max();
-        DataT lastCorrdZ = std::numeric_limits<DataT>::max();
-        DataT lastCorrdRPhi = std::numeric_limits<DataT>::max();
+          // needed to check for convergence
+          DataT lastCorrdR = std::numeric_limits<DataT>::max();
+          DataT lastCorrdZ = std::numeric_limits<DataT>::max();
+          DataT lastCorrdRPhi = std::numeric_limits<DataT>::max();
 
-        // interpolated global correction
-        DataT corrdR = 0;
-        DataT corrdRPhi = 0;
-        DataT corrdZ = 0;
+          for (int iter = 0; iter < nIter; ++iter) {
+            // 2. get new point coordinates
+            const DataT rCurrPos = radius + stepR;
+            const DataT zCurrPos = z + stepZ;
+            const DataT phiCurrPos = phi + stepPhi;
 
-        for (int iter = 0; iter < maxIter; ++iter) {
-          // 2. get new point coordinates
-          const DataT rCurrPos = radius + stepR;
-          const DataT zCurrPos = z + stepZ;
-          const DataT phiCurrPos = phi + stepPhi;
+            // abort calculation of drift path if electron reached inner/outer field cage or central electrode
+            if (rCurrPos <= getRMinSim(side) || rCurrPos >= getRMaxSim(side) || isBehindCE(zCurrPos, side, maxZBehindCE)) {
+              res.status = InversionStatus::Outside;
+              break;
+            }
 
-          // abort calculation of drift path if electron reached inner/outer field cage or central electrode
-          if (rCurrPos <= getRMinSim(side) || rCurrPos >= getRMaxSim(side) || getSide(zCurrPos) != side) {
-            break;
+            // interpolate global correction at new point and calculate position of global correction
+            DataT globCorrdZ, globCorrdR, globCorrdRPhi;
+            globCorr.evalDistCorr(zCurrPos, rCurrPos, phiCurrPos, globCorrdZ, globCorrdR, globCorrdRPhi);
+            DataT scaleCorrdZ = 0;
+            DataT scaleCorrdR = 0;
+            DataT scaleCorrdRPhi = 0;
+            if (useScaling) {
+              scSCaleInterpolator->evalDistCorr(zCurrPos, rCurrPos, phiCurrPos, scaleCorrdZ, scaleCorrdR, scaleCorrdRPhi);
+            }
+
+            res.corrdR = globCorrdR;
+            if (useScaling) {
+              res.corrdR += scale * scaleCorrdR;
+            }
+            const DataT rNewPos = rCurrPos + res.corrdR;
+
+            DataT corrPhi = 0;
+            if (useScaling) {
+              corrPhi = scale * scaleCorrdRPhi;
+            }
+            corrPhi += globCorrdRPhi;
+            corrPhi /= rCurrPos;
+
+            res.corrdRPhi = corrPhi * rNewPos; // normalize to new r coordinate
+            const DataT phiNewPos = phiCurrPos + corrPhi;
+
+            res.corrdZ = globCorrdZ;
+            if (useScaling) {
+              res.corrdZ += scale * scaleCorrdZ;
+            }
+            const DataT zNewPos = zCurrPos + res.corrdZ;
+            res.distance = std::max(std::abs(radius - rNewPos), std::max(std::abs(z - zNewPos), std::abs(phi - phiNewPos) * radius));
+
+            // approach desired coordinate
+            stepR += (radius - rNewPos) * approachR * stepFactor;
+            stepZ += (z - zNewPos) * approachZ * stepFactor;
+            stepPhi += (phi - phiNewPos) * approachPhi * stepFactor;
+
+            // check for convergence
+            const DataT diffCorrdR = std::abs(res.corrdR - lastCorrdR);
+            const DataT diffCorrdRZ = std::abs(res.corrdZ - lastCorrdZ);
+            const DataT diffCorrdRPhi = std::abs(res.corrdRPhi - lastCorrdRPhi);
+
+            // stop algorithm if converged
+            if (diffCorrdR < diffCorr && diffCorrdRZ < diffCorr && diffCorrdRPhi < diffCorr) {
+              res.status = InversionStatus::Converged;
+              break;
+            }
+
+            lastCorrdR = res.corrdR;
+            lastCorrdZ = res.corrdZ;
+            lastCorrdRPhi = res.corrdRPhi;
           }
+          return res;
+        };
 
-          // interpolate global correction at new point and calculate position of global correction
-          DataT globCorrdZ, globCorrdR, globCorrdRPhi;
-          globCorr.evalDistCorr(zCurrPos, rCurrPos, phiCurrPos, globCorrdZ, globCorrdR, globCorrdRPhi);
-          DataT scaleCorrdZ = 0;
-          DataT scaleCorrdR = 0;
-          DataT scaleCorrdRPhi = 0;
-          if (useScaling) {
-            scSCaleInterpolator->evalDistCorr(zCurrPos, rCurrPos, phiCurrPos, scaleCorrdZ, scaleCorrdR, scaleCorrdRPhi);
+        // converged, or already at the vertex: in single precision the rounding can keep the iteration from converging
+        const auto isSolved = [diffCorr](const Result& res) { return (res.status == InversionStatus::Converged) || (res.distance < 20 * diffCorr); };
+
+        Result result = iterate(1, maxIter, 0);
+        if (!isSolved(result)) {
+          // the iteration oscillates where the map is steep, or a step was too large and left the volume: repeat with smaller steps
+          const Result resultSmallSteps = iterate(INVERSIONSMALLSTEP, 2 * maxIter, getMaxZBehindCE(side));
+          if (isSolved(resultSmallSteps) || !(resultSmallSteps.distance >= result.distance)) {
+            result = resultSmallSteps;
           }
-
-          corrdR = globCorrdR;
-          if (useScaling) {
-            corrdR += scale * scaleCorrdR;
-          }
-          const DataT rNewPos = rCurrPos + corrdR;
-
-          DataT corrPhi = 0;
-          if (useScaling) {
-            corrPhi = scale * scaleCorrdRPhi;
-          }
-          corrPhi += globCorrdRPhi;
-          corrPhi /= rCurrPos;
-
-          corrdRPhi = corrPhi * rNewPos; // normalize to new r coordinate
-          const DataT phiNewPos = phiCurrPos + corrPhi;
-
-          corrdZ = globCorrdZ;
-          if (useScaling) {
-            corrdZ += scale * scaleCorrdZ;
-          }
-          const DataT zNewPos = zCurrPos + corrdZ;
-
-          // approach desired coordinate
-          stepR += (radius - rNewPos) * approachR;
-          stepZ += (z - zNewPos) * approachZ;
-          stepPhi += (phi - phiNewPos) * approachPhi;
-
-          // check for convergence
-          const DataT diffCorrdR = std::abs(corrdR - lastCorrdR);
-          const DataT diffCorrdRZ = std::abs(corrdZ - lastCorrdZ);
-          const DataT diffCorrdRPhi = std::abs(corrdRPhi - lastCorrdRPhi);
-
-          // stop algorithm if converged
-          if (diffCorrdR < diffCorr && diffCorrdRZ < diffCorr && diffCorrdRPhi < diffCorr) {
-            break;
-          }
-
-          lastCorrdR = corrdR;
-          lastCorrdZ = corrdZ;
-          lastCorrdRPhi = corrdRPhi;
+          nNotConverged += !isSolved(result) && (result.status == InversionStatus::NotConverged);
+          nOutside += !isSolved(result) && (result.status == InversionStatus::Outside);
         }
+        const DataT corrdR = result.corrdR;
+        const DataT corrdRPhi = result.corrdRPhi;
+        const DataT corrdZ = result.corrdZ;
+
         // set global distortions if algorithm converged or iterations exceed max numbers of iterations
         if (type == Type::Distortions) {
           mGlobalDistdR[side](iZ, iR, iPhi) = -corrdR;
@@ -920,6 +949,7 @@ void SpaceCharge<DataT>::calcGlobalDistCorrIterative(const DistCorrInterpolator<
       }
     }
   }
+  reportInversion(nNotConverged, nOutside, type, side);
   if (type == Type::Distortions) {
     warnNonFinite(mGlobalDistdR[side], mGlobalDistdRPhi[side], mGlobalDistdZ[side], "global distortions", side);
   } else {
@@ -1072,7 +1102,9 @@ void SpaceCharge<DataT>::calcGlobalDistCorrIterativeLinearCartesian(const DistCo
     initContainer(mGlobalCorrdRPhi[side], true);
   }
 
-#pragma omp parallel for num_threads(sNThreads)
+  unsigned long nNotConverged = 0;
+  unsigned long nOutside = 0;
+#pragma omp parallel for num_threads(sNThreads) reduction(+ : nNotConverged, nOutside)
   for (unsigned int iPhi = 0; iPhi < mParamGrid.NPhiVertices; ++iPhi) {
     const DataT phi = getPhiVertex(iPhi, side);
     for (unsigned int iR = 0; iR < mParamGrid.NRVertices; ++iR) {
@@ -1083,71 +1115,97 @@ void SpaceCharge<DataT>::calcGlobalDistCorrIterativeLinearCartesian(const DistCo
       for (unsigned int iZ = 1; iZ < mParamGrid.NZVertices; ++iZ) {
         const DataT z = getZVertex(iZ, side);
 
-        DataT stepX = 0;
-        DataT stepY = 0;
-        DataT stepZ = 0;
+        struct Result {
+          DataT lastCorrX = std::numeric_limits<DataT>::max();
+          DataT lastCorrY = std::numeric_limits<DataT>::max();
+          DataT lastCorrZ = std::numeric_limits<DataT>::max();
+          DataT lastX = std::numeric_limits<DataT>::max();
+          DataT lastY = std::numeric_limits<DataT>::max();
+          DataT distance = std::numeric_limits<DataT>::max();     // distance of the last corrected position to the vertex
+          InversionStatus status = InversionStatus::NotConverged; // status of the iteration
+        };
+        const auto iterate = [&](const DataT stepFactor, const int nIter, const DataT maxZBehindCE) {
+          Result res;
+          DataT stepX = 0;
+          DataT stepY = 0;
+          DataT stepZ = 0;
 
-        // needed to check for convergence
-        DataT lastCorrX = std::numeric_limits<DataT>::max();
-        DataT lastCorrY = std::numeric_limits<DataT>::max();
-        DataT lastCorrZ = std::numeric_limits<DataT>::max();
-        DataT lastX = std::numeric_limits<DataT>::max();
-        DataT lastY = std::numeric_limits<DataT>::max();
-        DataT lastZ = std::numeric_limits<DataT>::max();
+          for (int iter = 0; iter < nIter; ++iter) {
+            const DataT xCurrPos = x + stepX;
+            const DataT yCurrPos = y + stepY;
+            const DataT zCurrPos = z + stepZ;
 
-        for (int iter = 0; iter < maxIter; ++iter) {
-          const DataT xCurrPos = x + stepX;
-          const DataT yCurrPos = y + stepY;
-          const DataT zCurrPos = z + stepZ;
+            // abort calculation of drift path if electron reached inner/outer field cage or central electrode
+            const DataT rCurrPos = getRadiusFromCartesian(xCurrPos, yCurrPos);
+            if (rCurrPos <= getRMinSim(side) || rCurrPos >= getRMaxSim(side) || isBehindCE(zCurrPos, side, maxZBehindCE)) {
+              res.status = InversionStatus::Outside;
+              break;
+            }
 
-          // abort calculation of drift path if electron reached inner/outer field cage or central electrode
-          const DataT rCurrPos = getRadiusFromCartesian(xCurrPos, yCurrPos);
-          if (rCurrPos <= getRMinSim(side) || rCurrPos >= getRMaxSim(side) || getSide(zCurrPos) != side) {
-            break;
+            // interpolate global correction at new point and calculate position of global correction
+            DataT corrX = 0;
+            DataT corrY = 0;
+            DataT corrZ = 0;
+            (type == Type::Distortions) ? getCorrections(xCurrPos, yCurrPos, zCurrPos, side, corrX, corrY, corrZ) : getDistortions(xCurrPos, yCurrPos, zCurrPos, side, corrX, corrY, corrZ);
+
+            if (scSCale && scale != 0) {
+              DataT corrXScale = 0;
+              DataT corrYScale = 0;
+              DataT corrZScale = 0;
+              (type == Type::Distortions) ? scSCale->getCorrections(xCurrPos, yCurrPos, zCurrPos, side, corrXScale, corrYScale, corrZScale) : scSCale->getDistortions(xCurrPos, yCurrPos, zCurrPos, side, corrXScale, corrYScale, corrZScale);
+              corrX += scale * corrXScale;
+              corrY += scale * corrYScale;
+              corrZ += scale * corrZScale;
+            }
+
+            // check for convergence
+            const DataT diffCorrX = std::abs(corrX - res.lastCorrX);
+            const DataT diffCorrY = std::abs(corrY - res.lastCorrY);
+            const DataT diffCorrZ = std::abs(corrZ - res.lastCorrZ);
+
+            res.lastCorrX = corrX;
+            res.lastCorrY = corrY;
+            res.lastCorrZ = corrZ;
+            res.lastX = xCurrPos;
+            res.lastY = yCurrPos;
+
+            const DataT xNewPos = xCurrPos + corrX;
+            const DataT yNewPos = yCurrPos + corrY;
+            const DataT zNewPos = zCurrPos + corrZ;
+            res.distance = std::max(std::abs(x - xNewPos), std::max(std::abs(y - yNewPos), std::abs(z - zNewPos)));
+
+            // stop algorithm if converged
+            if ((diffCorrX < diffCorr) && (diffCorrY < diffCorr) && (diffCorrZ < diffCorr)) {
+              res.status = InversionStatus::Converged;
+              break;
+            }
+
+            // approach desired coordinate
+            stepX += (x - xNewPos) * approachX * stepFactor;
+            stepY += (y - yNewPos) * approachY * stepFactor;
+            stepZ += (z - zNewPos) * approachZ * stepFactor;
           }
+          return res;
+        };
 
-          // interpolate global correction at new point and calculate position of global correction
-          DataT corrX = 0;
-          DataT corrY = 0;
-          DataT corrZ = 0;
-          (type == Type::Distortions) ? getCorrections(xCurrPos, yCurrPos, zCurrPos, side, corrX, corrY, corrZ) : getDistortions(xCurrPos, yCurrPos, zCurrPos, side, corrX, corrY, corrZ);
+        // converged, or already at the vertex: in single precision the rounding can keep the iteration from converging
+        const auto isSolved = [diffCorr](const Result& res) { return (res.status == InversionStatus::Converged) || (res.distance < 20 * diffCorr); };
 
-          if (scSCale && scale != 0) {
-            DataT corrXScale = 0;
-            DataT corrYScale = 0;
-            DataT corrZScale = 0;
-            (type == Type::Distortions) ? scSCale->getCorrections(xCurrPos, yCurrPos, zCurrPos, side, corrXScale, corrYScale, corrZScale) : scSCale->getDistortions(xCurrPos, yCurrPos, zCurrPos, side, corrXScale, corrYScale, corrZScale);
-            corrX += scale * corrXScale;
-            corrY += scale * corrYScale;
-            corrZ += scale * corrZScale;
+        Result result = iterate(1, maxIter, 0);
+        if (!isSolved(result)) {
+          // the iteration oscillates where the map is steep, or a step was too large and left the volume: repeat with smaller steps
+          const Result resultSmallSteps = iterate(INVERSIONSMALLSTEP, 2 * maxIter, getMaxZBehindCE(side));
+          if (isSolved(resultSmallSteps) || !(resultSmallSteps.distance >= result.distance)) {
+            result = resultSmallSteps;
           }
-
-          // check for convergence
-          const DataT diffCorrX = std::abs(corrX - lastCorrX);
-          const DataT diffCorrY = std::abs(corrY - lastCorrY);
-          const DataT diffCorrZ = std::abs(corrZ - lastCorrZ);
-
-          lastCorrX = corrX;
-          lastCorrY = corrY;
-          lastCorrZ = corrZ;
-          lastX = xCurrPos;
-          lastY = yCurrPos;
-          lastZ = zCurrPos;
-
-          // stop algorithm if converged
-          if ((diffCorrX < diffCorr) && (diffCorrY < diffCorr) && (diffCorrZ < diffCorr)) {
-            break;
-          }
-
-          const DataT xNewPos = xCurrPos + corrX;
-          const DataT yNewPos = yCurrPos + corrY;
-          const DataT zNewPos = zCurrPos + corrZ;
-
-          // approach desired coordinate
-          stepX += (x - xNewPos) * approachX;
-          stepY += (y - yNewPos) * approachY;
-          stepZ += (z - zNewPos) * approachZ;
+          nNotConverged += !isSolved(result) && (result.status == InversionStatus::NotConverged);
+          nOutside += !isSolved(result) && (result.status == InversionStatus::Outside);
         }
+        const DataT lastCorrX = result.lastCorrX;
+        const DataT lastCorrY = result.lastCorrY;
+        const DataT lastCorrZ = result.lastCorrZ;
+        const DataT lastX = result.lastX;
+        const DataT lastY = result.lastY;
 
         const DataT xNew = lastX + lastCorrX;
         const DataT yNew = lastY + lastCorrY;
@@ -1192,6 +1250,20 @@ void SpaceCharge<DataT>::calcGlobalDistCorrIterativeLinearCartesian(const DistCo
         mGlobalCorrdZ[side](0, iR, iPhi) = 3 * (mGlobalCorrdZ[side](1, iR, iPhi) - mGlobalCorrdZ[side](2, iR, iPhi)) + mGlobalCorrdZ[side](3, iR, iPhi);
       }
     }
+  }
+  reportInversion(nNotConverged, nOutside, type, side);
+}
+
+template <typename DataT>
+void SpaceCharge<DataT>::reportInversion(const unsigned long nNotConverged, const unsigned long nOutside, const Type type, const Side side) const
+{
+  const std::string_view name = (type == Type::Distortions) ? "distortions" : "corrections";
+  const size_t nVertices = static_cast<size_t>(mParamGrid.NPhiVertices) * mParamGrid.NRVertices * (mParamGrid.NZVertices - 1);
+  if (nNotConverged) {
+    LOGP(warning, "Global {} for side {}: the iteration did not converge for {} of {} vertices, the values there can be wrong", name, getSideName(side), nNotConverged, nVertices);
+  }
+  if (nOutside) {
+    LOGP(info, "Global {} for side {}: no solution inside of the volume for {} of {} vertices, the last value inside is used", name, getSideName(side), nOutside, nVertices);
   }
 }
 

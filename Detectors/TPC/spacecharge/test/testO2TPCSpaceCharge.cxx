@@ -366,6 +366,49 @@ BOOST_AUTO_TEST_CASE(SpaceCharge_densityFromHistoBinning_test)
   BOOST_CHECK_EQUAL(getNDifferentDensity(scShifted, scRef), 0);
 }
 
+/// inversion of steep global corrections: with a slope dC/dr > 1 the iteration with full steps oscillates, although the corrections can be inverted.
+/// The distortions D have to fulfil p + D(p) + C(p + D(p)) = p, also next to the central electrode where the solution can be behind the electrode
+BOOST_AUTO_TEST_CASE(SpaceCharge_invertSteepCorrections_test)
+{
+  SC::setNThreads(4);
+  const int nZ = 33;
+  const int nR = 257;
+  const int nPhi = 18;
+  for (const bool cartesian : {false, true}) {
+    for (const auto side : {Side::A, Side::C}) {
+      SC sc(0, nZ, nR, nPhi);
+      const DataT sign = (side == Side::A) ? 1 : -1;
+      sc.setGlobalCorrections([sign](int, DataT gx, DataT gy, DataT gz, DataT& gCx, DataT& gCy, DataT& gCz) {
+        const DataT r = std::sqrt(gx * gx + gy * gy);
+        const DataT cR = 2 * std::tanh(0.75 * (r - 150)) - 3 * std::exp(-(r - 83.5) / 10); // slope up to 1.5 at r = 150 cm
+        gCx = cR * gx / r;
+        gCy = cR * gy / r;
+        gCz = sign * 0.5;
+      },
+                              side);
+      if (cartesian) {
+        sc.calcGlobalDistWithGlobalCorrIterativeLinearCartesian(side);
+      } else {
+        sc.calcGlobalDistWithGlobalCorrIterative(side);
+      }
+      DataT maxResidual = 0;
+      for (int iPhi = 0; iPhi < nPhi; ++iPhi) {
+        for (int iR = 0; iR < nR; ++iR) {
+          for (int iZ = 1; iZ < nZ; ++iZ) {
+            const DataT r = sc.getRVertex(iR, side);
+            const DataT distR = sc.getGlobalDistR(iZ, iR, iPhi, side);
+            const DataT distZ = sc.getGlobalDistZ(iZ, iR, iPhi, side);
+            DataT corrZ, corrR, corrRPhi;
+            sc.getCorrectionsCyl(sc.getZVertex(iZ, side) + distZ, r + distR, sc.getPhiVertex(iPhi, side), side, corrZ, corrR, corrRPhi);
+            maxResidual = std::max({maxResidual, std::abs(distR + corrR), std::abs(distZ + corrZ)});
+          }
+        }
+      }
+      BOOST_CHECK_SMALL(maxResidual, 1e-3);
+    }
+  }
+}
+
 /// write the object to a file and read it back: the grid (transient) has to be set up from the stored number of vertices
 /// without calling initAfterReadingFromFile() (read rule in the LinkDef)
 template <typename T>
