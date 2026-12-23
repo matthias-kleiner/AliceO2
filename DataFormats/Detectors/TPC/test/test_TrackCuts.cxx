@@ -14,8 +14,26 @@
 #define BOOST_TEST_DYN_LINK
 #include <boost/test/unit_test.hpp>
 #include "DataFormatsTPC/TrackCuts.h"
+#include "DataFormatsTPC/TrackTPC.h"
 
 BOOST_AUTO_TEST_CASE(ReadWriteROOTFile)
 {
   o2::tpc::TrackCuts trackcuts;
+}
+
+BOOST_AUTO_TEST_CASE(CutLooper)
+{
+  // the track ends closer to the central electrode than it starts
+  o2::tpc::TrackTPC looper;
+  looper.setZ(100.f);
+  o2::track::TrackParCov outer;
+  outer.setZ(50.f);
+  looper.setOuterParam(std::move(outer));
+
+  o2::tpc::TrackCuts cuts;
+  BOOST_CHECK(!cuts.goodTrack(looper)); // on by default
+  cuts.setCutLooper(false);
+  BOOST_CHECK(cuts.goodTrack(looper));
+  cuts.setCutLooper(true);
+  BOOST_CHECK(!cuts.goodTrack(looper));
 }
