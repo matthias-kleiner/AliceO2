@@ -71,6 +71,7 @@ class TrackMethods
         for (int j = i + 1; j < lim; j++) {
           if (clMap[j]) {
             crossed++;
+            break; // count row i only once
           }
         }
       }
