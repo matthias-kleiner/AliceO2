@@ -254,7 +254,7 @@ inline math_utils::StatisticsData FastHisto<T>::getStatisticsData(const float lo
   }
 
   // total histogram content
-  const T integral = std::accumulate(mBinCont.begin(), mBinCont.end(), 0);
+  const T integral = std::accumulate(mBinCont.begin(), mBinCont.end(), T(0));
   if (integral == 0) {
     return data;
   }
@@ -298,7 +298,7 @@ inline math_utils::StatisticsData FastHisto<T>::getStatisticsData(const float lo
   // set last bin
   // TODO move to upper loop
   const float xcenter = mXmin + (bin + 0.5f + shiftBin) * binWidth;
-  const T upFrac = mBinCont[bin] - (static_cast<float>(countContent) - upperBound);
+  const float upFrac = mBinCont[bin] - (static_cast<float>(countContent) - upperBound);
   const float tmpMean = upFrac * xcenter;
   mean += tmpMean;
   sum += upFrac;
