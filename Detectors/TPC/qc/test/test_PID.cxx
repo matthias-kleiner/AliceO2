@@ -31,7 +31,7 @@ BOOST_AUTO_TEST_CASE(ReadWriteROOTFile)
 namespace
 {
 /// track with a momentum of 0.5 GeV/c, clusters in all rows and the dE/dx of a MIP
-o2::tpc::TrackTPC makeTrack(int charge, float alpha, float bz, o2::track::PID pid = o2::track::PID::Pion)
+o2::tpc::TrackTPC makeTrack(int charge, float alpha, float bz, o2::track::PID pid = o2::track::PID::Pion, bool cSide = false)
 {
   const std::array<float, 5> par{1.f, 10.f, 0.1f, 0.1f, charge / 0.5f};
   const o2::track::TrackParCov inner(85.f, alpha, par, std::array<float, 15>{});
@@ -44,7 +44,7 @@ o2::tpc::TrackTPC makeTrack(int charge, float alpha, float bz, o2::track::PID pi
   track.setPID(pid);
   track.setOuterParam(std::move(outer));
   track.setClusterRef(0, 152);
-  track.setHasASideClusters();
+  cSide ? track.setHasCSideClusters() : track.setHasASideClusters();
   o2::tpc::dEdxInfo dEdx;
   dEdx.dEdxTotTPC = dEdx.dEdxTotIROC = dEdx.dEdxTotOROC1 = dEdx.dEdxTotOROC2 = dEdx.dEdxTotOROC3 = 50.f;
   dEdx.dEdxMaxTPC = dEdx.dEdxMaxIROC = dEdx.dEdxMaxOROC1 = dEdx.dEdxMaxOROC2 = dEdx.dEdxMaxOROC3 = 50.f;
@@ -104,4 +104,25 @@ BOOST_AUTO_TEST_CASE(MergeHypothesis)
     BOOST_CHECK_CLOSE(merged->GetMaximum(), id + 1., 1e-4);
     BOOST_CHECK_EQUAL(merged->GetEntries(), 15);
   }
+}
+
+// the MIP histograms against phi exist only for the whole TPC: one entry per track, also if regions are missing
+BOOST_AUTO_TEST_CASE(MipsVsPhi)
+{
+  o2::tpc::qc::PID pid;
+  pid.initializeHistograms();
+  auto track = makeTrack(1, 0.17f, 5.f);
+  pid.processTrack(track, 1);
+  auto dEdx = track.getdEdx();
+  dEdx.NHitsOROC3 = dEdx.NHitsSubThresholdOROC3 = 0;
+  track.setdEdx(dEdx);
+  pid.processTrack(track, 1);
+
+  pid.processTrack(makeTrack(-1, 3.3f, 5.f, o2::track::PID::Pion, true), 1);
+
+  const auto& hists = pid.getMapOfHisto();
+  BOOST_CHECK_EQUAL(hists.at("hdEdxTotMIP")[0]->GetEntries(), 3);
+  BOOST_CHECK_EQUAL(hists.at("hdEdxTotMIP")[4]->GetEntries(), 2);
+  BOOST_CHECK_EQUAL(hists.at("hdEdxVsPhiMipsAside")[0]->GetEntries(), 2);
+  BOOST_CHECK_EQUAL(hists.at("hdEdxVsPhiMipsCside")[0]->GetEntries(), 1);
 }

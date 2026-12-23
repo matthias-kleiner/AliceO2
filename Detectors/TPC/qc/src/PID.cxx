@@ -218,7 +218,8 @@ bool PID::processTrack(const o2::tpc::TrackTPC& track, size_t nTracks)
       }
 
       if (std::abs(tgl) < mCutAbsTgl) {
-        if (!mTurnOffHistosForAsync) {
+        // one histogram for the whole TPC: fill it once per track, not once per region
+        if (!mTurnOffHistosForAsync && idEdxType == 0) {
           if (track.hasASideClustersOnly()) {
             mMapHist["hdEdxVsPhiMipsAside"][0]->Fill(phi, dEdxTot[0]);
           } else if (track.hasCSideClustersOnly()) {
