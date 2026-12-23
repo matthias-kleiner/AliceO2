@@ -195,11 +195,6 @@ void GPURecoWorkflowSpec::finaliseCCDBTPC(ConcreteDataMatcher& matcher, void* ob
     const float minResidualGain = 0.7f;
     const float maxResidualGain = 1.3f;
     mdEdxCalibContainerBufferNew.get()->setGainMapResidual(gainMapResidual->at("GainMap"), minResidualGain, maxResidualGain);
-  } else if (matcher == ConcreteDataMatcher(gDataOriginTPC, "PADTHRESHOLD", 0)) {
-    LOGP(info, "Updating threshold map from CCDB");
-    copyCalibsToBuffer();
-    const auto* thresholdMap = static_cast<std::unordered_map<std::string, o2::tpc::CalDet<float>>*>(obj);
-    mdEdxCalibContainerBufferNew.get()->setZeroSupresssionThreshold(thresholdMap->at("ThresholdMap"));
   } else if (matcher == ConcreteDataMatcher(gDataOriginTPC, "TOPOLOGYGAIN", 0) && !(dEdxCalibContainer->isTopologyCorrectionSplinesSet())) {
     LOGP(info, "Updating Q topology correction from CCDB");
     copyCalibsToBuffer();
@@ -223,14 +218,20 @@ void GPURecoWorkflowSpec::finaliseCCDBTPC(ConcreteDataMatcher& matcher, void* ob
   } else if (matcher == ConcreteDataMatcher(gDataOriginTPC, "TPCRUNINFO", 0)) {
     copyCalibsToBuffer();
     const auto* fee = static_cast<o2::tpc::FEEConfig*>(obj);
-    mTPCDeadChannelMapCreator->setDeadChannelMapFEEConfig(*fee);
-    mTPCDeadChannelMapCreator->finalizeDeadChannelMap();
-    mdEdxCalibContainerBufferNew.get()->setDeadChannelMap(mTPCDeadChannelMapCreator->getDeadChannelMap());
-    LOGP(info,
-         "Updating dead channel map with the FEE info (tag {}) loaded via TPCRUNINFO"
-         " for creation time {}: {} / {} dead pads from FEE info / total, with",
-         std::underlying_type_t<o2::tpc::FEEConfig::Tags>(fee->tag), mCreationForCalib,
-         mTPCDeadChannelMapCreator->getDeadChannelMapFEE().getSum<int32_t>(), mTPCDeadChannelMapCreator->getDeadChannelMap().getSum<int32_t>());
+    if (mTPCDeadChannelMapCreator->useSource(tpc::SourcesDeadMap::FEEConfig)) {
+      mTPCDeadChannelMapCreator->setDeadChannelMapFEEConfig(*fee);
+      mTPCDeadChannelMapCreator->finalizeDeadChannelMap();
+      mdEdxCalibContainerBufferNew.get()->setDeadChannelMap(mTPCDeadChannelMapCreator->getDeadChannelMap());
+      LOGP(info,
+           "Updating dead channel map with the FEE info (tag {}) loaded via TPCRUNINFO"
+           " for creation time {}: {} / {} dead pads from FEE info / total, with",
+           std::underlying_type_t<o2::tpc::FEEConfig::Tags>(fee->tag), mCreationForCalib,
+           mTPCDeadChannelMapCreator->getDeadChannelMapFEE().getSum<int32_t>(), mTPCDeadChannelMapCreator->getDeadChannelMap().getSum<int32_t>());
+    }
+    if (dEdxCalibContainer->isCorrectionCCDB(o2::tpc::CalibsdEdx::CalThresholdMap)) {
+      LOGP(info, "Updating threshold map with the FEE info (tag {}) loaded via TPCRUNINFO", std::underlying_type_t<o2::tpc::FEEConfig::Tags>(fee->tag));
+      mdEdxCalibContainerBufferNew.get()->setZeroSupresssionThreshold(fee->getPadMap(o2::tpc::FEEConfig::PadConfig::ThresholdMap));
+    }
   } else if (mTPCVDriftHelper->accountCCDBInputs(matcher, obj)) {
   } else if (matcher == ConcreteDataMatcher(gDataOriginTPC, "NNCLUSTERIZER_C1", 0)) {
     mConfig->configCalib.nnClusterizerNetworks[0] = static_cast<o2::tpc::ORTRootSerializer*>(obj);
@@ -268,15 +269,11 @@ bool GPURecoWorkflowSpec::fetchCalibsCCDBTPC<GPUCalibObjectsConst>(ProcessingCon
     // these calibrations are only defined for the tracking
     if (mSpecConfig.outputTracks) {
       // update the calibration objects in case they changed in the CCDB
-      if (dEdxCalibContainer->isCorrectionCCDB(o2::tpc::CalibsdEdx::CalThresholdMap)) {
-        pc.inputs().get<std::unordered_map<std::string, o2::tpc::CalDet<float>>*>("tpcthreshold");
-      }
-
       if (mTPCDeadChannelMapCreator->useSource(tpc::SourcesDeadMap::IDCPadStatus)) {
         pc.inputs().get<o2::tpc::CalDet<tpc::PadFlags>*>("tpcidcpadflags");
       }
 
-      if (mTPCDeadChannelMapCreator->useSource(tpc::SourcesDeadMap::FEEConfig)) {
+      if (mTPCDeadChannelMapCreator->useSource(tpc::SourcesDeadMap::FEEConfig) || dEdxCalibContainer->isCorrectionCCDB(o2::tpc::CalibsdEdx::CalThresholdMap)) {
         pc.inputs().get<o2::tpc::FEEConfig*>("tpcruninfo");
       }
 
