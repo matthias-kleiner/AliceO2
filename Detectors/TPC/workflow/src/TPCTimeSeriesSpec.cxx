@@ -55,6 +55,9 @@
 #include "TPCCalibration/PressureTemperatureHelper.h"
 #include "TPCBaseRecSim/CDBTypes.h"
 #include "TPCCalibration/SectorEdgeFluctuations.h"
+#include "DataFormatsTPC/ClusterNative.h"
+#include "DataFormatsTPC/WorkflowHelper.h"
+#include "GPUTPCGMMergedTrackHit.h"
 
 using namespace o2::globaltracking;
 using GTrackID = o2::dataformats::GlobalTrackID;
@@ -363,7 +366,7 @@ class TPCTimeSeries : public Task
               mask |= o2::dataformats::MatchInfoTOF::QualityFlags::hasT0_1BCbefore;
             }
             if (hasT0_2BCbefore) { // 10th bit if FT0-AC also 2BCs before
-              mask |= o2::dataformats::MatchInfoTOF::QualityFlags::hasT0_1BCbefore;
+              mask |= o2::dataformats::MatchInfoTOF::QualityFlags::hasT0_2BCbefore;
             }
 
             idxTPCTrackToTOFCluster[refTPC] = {tpctofmatch.getIdxTOFCl(), tpctofmatch.getDXatTOF(), tpctofmatch.getDZatTOF(), ltIntegral, signal, deltaT, mask, tpctofmatch.getChannel() % 8736};
@@ -429,6 +432,8 @@ class TPCTimeSeries : public Task
     // getting cluster references for cluster bitmask
     if (mUnbinnedWriter) {
       mTPCTrackClIdx = pc.inputs().get<gsl::span<o2::tpc::TPCClRefElem>>("trackTPCClRefs");
+      mTPCClusterShMap = recoData.clusterShMapTPC;
+      mTPCClusters = recoData.inputsTPCclusters ? &recoData.inputsTPCclusters->clusterIndex : nullptr;
       mFirstTFOrbit = processing_helpers::getFirstTForbit(pc);
       // TRD-triggered BCs as BC numbers from the TF start (orbit mFirstTFOrbit, bc 0), in the order of mTRDTrigBCs (sorted)
       const o2::InteractionRecord irTFStart(0, mFirstTFOrbit);
@@ -1230,6 +1235,8 @@ class TPCTimeSeries : public Task
   float maxITSTPCDCAr_comb{0.2};                                           ///< max abs DCA for ITS-TPC DCA to vertex
   float maxITSTPCDCAz_comb{0.2};                                           ///< max abs DCA for ITS-TPC DCA to vertex
   gsl::span<const TPCClRefElem> mTPCTrackClIdx{};                          ///< cluster refs for debugging
+  gsl::span<const unsigned char> mTPCClusterShMap{};                       ///< flags of the clusters (shared) of the current TF
+  const o2::tpc::ClusterNativeAccess* mTPCClusters{nullptr};               ///< clusters of the current TF (nullptr if not available)
   std::vector<std::array<FillVals, 2>> mBufferVals;                        ///< buffer for multithreading
   uint32_t mFirstTFOrbit{0};                                               ///< first TF orbit
   float mTimeWindowMUS{50};                                                ///< time window in mus for local mult estimate
@@ -1499,13 +1506,14 @@ class TPCTimeSeries : public Task
       }
       if (writeData || writeDataITSTPC || minBiasOk) {
         auto clusterMask = makeClusterBitMask(trackFull);
+        const int nClShared = countSharedClusters(trackFull);
         const auto& trkOrig = tracksTPC[iTrk];
         const bool isNearestVtx = (idxITSTPC.back() == -1); // is nearest vertex in case no vertex was found
         const float mx_ITS = hasITSTPC ? tracksITSTPC[idxITSTPC.front()].getX() : -1;
         const float pt_ITS = hasITSTPC ? tracksITSTPC[idxITSTPC.front()].getQ2Pt() : -1;
         const float chi2match_ITSTPC = hasITSTPC ? tracksITSTPC[idxITSTPC.front()].getChi2Match() : -1;
         const int nClITS = idxITSCheck ? tracksITS[idxITSTrack].getNClusters() : -1;
-        const int chi2ITS = idxITSCheck ? tracksITS[idxITSTrack].getChi2() : -1;
+        const float chi2ITS = idxITSCheck ? tracksITS[idxITSTrack].getChi2() : -1;
         // D1: ITS cluster sizes (4-bit per layer, mask bit 28 = kSharedClusters)
         const uint32_t itsClusterSizes = idxITSCheck ? (static_cast<uint32_t>(tracksITS[idxITSTrack].getClusterSizes()) & 0x0FFFFFFFu) : 0u;
         const bool itsHasSharedClusters = idxITSCheck ? tracksITS[idxITSTrack].hasSharedClusters() : false;
@@ -1780,7 +1788,7 @@ class TPCTimeSeries : public Task
                             << "tpc_timebin=" << trkOrig.getTime0()
                             << "qpt=" << trkOrig.getParam(4)
                             << "ncl=" << trkOrig.getNClusters()
-                            << "ncl_shared=" << trkOrig.getNClusters()
+                            << "ncl_shared=" << nClShared
                             << "tgl=" << trkOrig.getTgl()
                             << "side_type=" << typeSide
                             << "phi=" << trkOrig.getPhi()
@@ -1951,6 +1959,25 @@ class TPCTimeSeries : public Task
       tpcClusterMask[padrow] = true;
     }
     return tpcClusterMask;
+  }
+
+  /// \return returns number of clusters which are shared with other tracks (-1 if the information is not available)
+  int countSharedClusters(const TrackTPC& track) const
+  {
+    if (!mTPCClusters || (mTPCClusterShMap.size() < mTPCClusters->nClustersTotal)) {
+      return -1;
+    }
+    int nShared = 0;
+    const int nCl = track.getNClusterReferences();
+    for (int j = 0; j < nCl; ++j) {
+      uint8_t sector, padrow;
+      uint32_t clusterIndexInRow;
+      track.getClusterReference(mTPCTrackClIdx, j, sector, padrow, clusterIndexInRow);
+      if (mTPCClusterShMap[mTPCClusters->clusterOffset[sector][padrow] + clusterIndexInRow] & o2::gpu::GPUTPCGMMergedTrackHit::flagShared) {
+        ++nShared;
+      }
+    }
+    return nShared;
   }
 
   /// find number of neighbouring tracks for mult estimate
