@@ -53,7 +53,7 @@ class TPCFLPIDCDevice : public o2::framework::Task
   {
     LOGP(debug, "Processing IDCs for TF {} for CRUs {} to {}", processing_helpers::getCurrentTF(pc), mCRUs.front(), mCRUs.back());
 
-    if (mBuffer.startTF(processing_helpers::getCurrentTF(pc))) {
+    if (mBuffer.startTF(processing_helpers::getCurrentTF(pc), processing_helpers::getRunNumber(pc))) {
       sendOutput(pc);
     }
 

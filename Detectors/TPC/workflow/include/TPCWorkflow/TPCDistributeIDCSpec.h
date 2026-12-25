@@ -29,6 +29,7 @@
 #include "TPCWorkflow/TPCFLPIDCSpec.h"
 #include "TPCCalibration/IDCFactorization.h"
 #include "TPCCalibration/IDCIntervalBuffer.h"
+#include "TPCCalibration/IDCTFBuffer.h"
 #include "TPCBase/CRU.h"
 #include "MemoryResources/MemoryResources.h"
 #include "TPCWorkflow/ProcessingHelpers.h"
@@ -46,7 +47,7 @@ class TPCDistributeIDCSpec : public o2::framework::Task
 {
  public:
   TPCDistributeIDCSpec(const std::vector<uint32_t>& crus, const unsigned int timeframes, const int nTFsBuffer, const unsigned int outlanes, const int firstTF, std::shared_ptr<o2::base::GRPGeomRequest> req)
-    : mCRUs{crus}, mOutLanes{outlanes}, mFirstTF{firstTF}, mIntervals{crus, timeframes, nTFsBuffer, outlanes}, mCCDBRequest(req), mSendTimeInfo(outlanes)
+    : mCRUs{crus}, mOutLanes{outlanes}, mFirstTF{firstTF}, mNTFsBuffer{nTFsBuffer}, mIntervals{crus, timeframes, nTFsBuffer, outlanes}, mCCDBRequest(req), mSendTimeInfo(outlanes)
   {
     // pre calculate data description for output
     mDataDescrOut.reserve(mOutLanes);
@@ -106,11 +107,12 @@ class TPCDistributeIDCSpec : public o2::framework::Task
       }
     }
 
-    const auto tf = processing_helpers::getCurrentTF(pc);
+    // last TF of the received buffer. This is not the current TF in case the last TF of the buffer was lost on the FLP
+    const long tf = IDCTFBuffer::getLastTFSent(processing_helpers::getCurrentTF(pc), mNTFsBuffer);
 
     if (!mFirstTFSet) {
       // automatically detect firstTF in case firstTF was not specified. Values < -1 are used as an offset
-      const long firstTF = (mFirstTF <= -1) ? (static_cast<long>(tf) + std::abs(mFirstTF + 1)) : mFirstTF;
+      const long firstTF = (mFirstTF <= -1) ? (tf + std::abs(mFirstTF + 1)) : mFirstTF;
       LOGP(info, "Setting {} as first TF", firstTF);
       mIntervals.setFirstTF(firstTF);
       mFirstTFSet = true;
@@ -182,6 +184,7 @@ class TPCDistributeIDCSpec : public o2::framework::Task
   const std::vector<uint32_t> mCRUs{};                    ///< CRUs to process in this instance
   const unsigned int mOutLanes{};                         ///< number of output lanes
   const int mFirstTF{};                                   ///< first TF which is used (<= -1: automatic detection)
+  const int mNTFsBuffer{1};                               ///< number of TFs which are buffered on the FLPs
   bool mFirstTFSet{false};                                ///< flag if the first TF of the first aggregation interval was set
   IDCIntervalBuffer mIntervals;                           ///< received CRUs for the current aggregation intervals
   std::shared_ptr<o2::base::GRPGeomRequest> mCCDBRequest; ///< info for CCDB request

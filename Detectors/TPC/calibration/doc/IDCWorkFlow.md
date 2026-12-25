@@ -48,6 +48,7 @@ On the aggregator node the `IDC`s from the FLPs are received by an input proxy a
 crus="0-359"                # expect data from all CRUs from FLPs
 lanes=2                     # number of parallel devices for the factorization (min. 2 devices should be used)
 nTFs=1000                   # number of TFs which will be used for the factorization
+nBuffer=100                 # number of TFs which are buffered on the FLPs (--n-TFs-buffer of o2-tpc-idc-flp)
 url="http://localhost:8080" # CCDB URI: for local CCDB or use "http://ccdb-test.cern.ch:8080"
 ```
 
@@ -72,6 +73,7 @@ Receiving the `IDC`s from the proxy and distribute them to the `o2-tpc-idc-facto
 o2-tpc-idc-distribute  \
 --crus=${crus}         \ # expected CRUs
 --timeframes ${nTFs}   \ # number of TFs which will be send to one factorization device
+--n-TFs-buffer ${nBuffer} \ # number of TFs which are buffered on the FLPs
 --output-lanes ${lanes}  # number of output lanes for parallelisation of factorisation
 ```
 
@@ -82,6 +84,7 @@ Perform the factorization of the `IDC`s i.e. convert the `IDC`s to `IDC0`, `IDC1
 o2-tpc-idc-factorize                \
 --crus=${crus}                      \ # expected CRUs
 --timeframes ${nTFs}                \ # number of TFs which were send from o2-tpc-idc-distribute
+--n-TFs-buffer ${nBuffer}           \ # number of TFs which are buffered on the FLPs
 --input-lanes ${lanes}              \ # number of lanes which were defined in o2-tpc-idc-distribute
 --groupPads "5,6,7,8,4,5,6,8,10,13" \ # number of pads in pad direction which are grouped
 --groupRows "2,2,2,3,3,3,2,2,2,2"   \ # number of pads in row direction which are grouped
@@ -154,7 +157,6 @@ o2-dpl-raw-proxy ${ARGS_ALL}        \
 --input-lanes ${lanes}              \
 --nthreads-grouping 8               \
 --nthreads-IDC-factorization 8      \
---nTFsMessage 250                   \
 --enablePadStatusMap true           \
 --enable-CCDB-output true           \
 --sendOutputScaler true             \
@@ -213,7 +215,7 @@ o2-raw-file-reader-workflow --detect-tf0 --shm-segment-size ${shm} --input-conf 
 # IDC generator Workflow
 
 One can also generate `IDC`s as input for the `o2-tpc-idc-flp` workflow using the `o2-tpc-idc-test-generator` workflow.
-The `IDC`s can be generated randomly from a gaussian distribution or one can load `IDC`s from a `IDCGroup.root` file (`--load-from-file true`) created from a simulation etc. which were written to file with the `o2-tpc-idc-flp` workflow (`o2-tpc-idc-flp --dump-idcs-flp true`).
+The `IDC`s can be generated randomly from a gaussian distribution or one can load `IDC`s from a `IDCGroup.root` file (`--load-from-file true`) created from a simulation etc. The `o2-tpc-idc-flp` workflow writes such files (`o2-tpc-idc-flp --dump-idcs-flp true`): one file `IDCs_<lane>_tf_<tf>.root` for each TF. One of them, which has to contain all CRUs, has to be renamed to `IDCGroup.root`.
 The number of orbits per TF can be set with `--configKeyValues "HBFUtils.nHBFPerTF=32"` (default 128). For 32 orbits per TF the number of TFs and the number of buffered TFs have to be four times larger to get the same length of the aggregation interval.
 
 ``` bash
@@ -238,7 +240,6 @@ o2-tpc-idc-test-generator           \
 --configKeyValues 'TPCIDCGroupParam.groupPadsSectorEdges=32211' \
 --enable-CCDB-output true           \
 --sendOutputScaler true             \
---nTFsMessage 250                   \
 | o2-tpc-idc-scaler                 \
 -b
 ```

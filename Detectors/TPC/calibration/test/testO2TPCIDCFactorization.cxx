@@ -86,7 +86,7 @@ void checkFactorization(const IDCFactorization& factorization, const std::vector
             const unsigned int interval = index / nPads;
             const float idcOne = factorization.getIDCOneVec(side)[tf * NINTERVALS + interval];
             const float idcDelta = factorization.getIDCDeltaValuesUncompressed(tf, side)[interval * nPadsSide + offset + pad]; // one TF per chunk
-            nWrongIDCs += std::abs(idcZero * idcOne * (idcDelta + 1) - idc) > 1e-4f * idc;
+            nWrongIDCs += !(std::abs(idcZero * idcOne * (idcDelta + 1) - idc) < 1e-4f * idc);                                  // also check for NaN
           }
         }
       }
@@ -96,6 +96,40 @@ void checkFactorization(const IDCFactorization& factorization, const std::vector
   }
   BOOST_CHECK_EQUAL(nWrongIDC0, 0);
   BOOST_CHECK_EQUAL(nWrongIDCs, 0);
+}
+
+/// compare IDC1 with the truncated mean of IDC / IDC0, which is calculated by sorting the values
+void checkIDCOne(const IDCFactorization& factorization, const std::vector<std::vector<std::vector<float>>>& idcs)
+{
+  int nWrong = 0;
+  for (const auto side : {Side::A, Side::C}) {
+    const auto& idcOne = factorization.getIDCOneVec(side);
+    BOOST_REQUIRE_EQUAL(idcOne.size(), NTFS * NINTERVALS);
+    for (unsigned int index = 0; index < idcOne.size(); ++index) {
+      std::vector<float> ratios;
+      for (unsigned int cru = 0; cru < CRU::MaxCRU; ++cru) {
+        const CRU cruTmp(cru);
+        const auto& idcsTF = idcs[cru][index / NINTERVALS];
+        if ((cruTmp.side() != side) || idcsTF.empty()) {
+          continue;
+        }
+        const unsigned int nPads = Mapper::PADSPERREGION[cruTmp.region()];
+        const unsigned int offset = (cruTmp.sector() % SECTORSPERSIDE) * Mapper::getPadsInSector() + Mapper::GLOBALPADOFFSET[cruTmp.region()];
+        for (unsigned int pad = 0; pad < nPads; ++pad) {
+          const float idc = idcsTF[(index % NINTERVALS) * nPads + pad];
+          if ((idc != -1) && (idc != 0)) {
+            ratios.emplace_back(idc / factorization.getIDCZeroVec(side)[offset + pad]);
+          }
+        }
+      }
+      std::sort(ratios.begin(), ratios.end());
+      const auto start = ratios.begin() + static_cast<int>(0.05f * ratios.size());
+      const auto end = ratios.begin() + static_cast<int>(0.95f * ratios.size());
+      const double mean = std::accumulate(start, end, 0.) / (end - start);
+      nWrong += !(std::abs(idcOne[index] - mean) < 1e-5); // also check for NaN
+    }
+  }
+  BOOST_CHECK_EQUAL(nWrong, 0);
 }
 
 BOOST_AUTO_TEST_CASE(IDCFactorization_closure_test)
@@ -118,6 +152,7 @@ BOOST_AUTO_TEST_CASE(IDCFactorization_closure_test)
     factorization.factorizeIDCs(false, true);
     BOOST_CHECK_EQUAL(factorization.getNIntegrationIntervals(), NTFS * NINTERVALS);
     checkFactorization(factorization, idcs);
+    checkIDCOne(factorization, idcs);
   }
 }
 

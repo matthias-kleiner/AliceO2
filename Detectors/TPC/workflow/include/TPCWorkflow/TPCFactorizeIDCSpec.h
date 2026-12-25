@@ -30,6 +30,7 @@
 #include "Headers/DataHeader.h"
 #include "TPCCalibration/IDCFactorization.h"
 #include "TPCCalibration/IDCAverageGroup.h"
+#include "TPCCalibration/IDCTFBuffer.h"
 #include "CCDB/CcdbApi.h"
 #include "TPCWorkflow/TPCDistributeIDCSpec.h"
 #include "TPCBase/CRU.h"
@@ -95,7 +96,8 @@ class TPCFactorizeIDCSpec : public o2::framework::Task
       }
     }
 
-    const auto currTF = processing_helpers::getCurrentTF(pc);
+    // last TF of the received buffer. This is not the current TF in case the last TF of the buffer was lost on the FLP
+    const long currTF = IDCTFBuffer::getLastTFSent(processing_helpers::getCurrentTF(pc), mNTFsBuffer);
     if (pc.inputs().isValid("firstTF")) {
       const auto firstTF = pc.inputs().get<long>("firstTF");
       if ((mTFFirst != -1) && (mTFFirst != firstTF)) {
@@ -127,7 +129,7 @@ class TPCFactorizeIDCSpec : public o2::framework::Task
 
     // set time stamp only once for each aggregation interval
     if (mTimestampStart == 0) {
-      setTimeStampCCDB(relTF, pc);
+      setTimeStampCCDB(relTF, currTF, pc);
     }
 
     // loop over input data
@@ -432,14 +434,16 @@ class TPCFactorizeIDCSpec : public o2::framework::Task
     mProcessedCRUs = 0;
   }
 
-  void setTimeStampCCDB(const long relTF, o2::framework::ProcessingContext& pc)
+  /// \param relTF index of the received buffer in the aggregation interval
+  /// \param lastTF last TF of the received buffer
+  void setTimeStampCCDB(const long relTF, const long lastTF, o2::framework::ProcessingContext& pc)
   {
     // return if the tf info is not set
     if (mUsePrecisetimeStamp && !mTFInfo.second) {
       return;
     }
     const auto& tinfo = pc.services().get<o2::framework::TimingInfo>();
-    const auto nOrbitsOffset = (relTF * mNTFsBuffer + (mNTFsBuffer - 1)) * mTFInfo.second; // offset to first orbit of IDCs of current orbit
+    const auto nOrbitsOffset = (relTF * mNTFsBuffer + (mNTFsBuffer - 1) + (static_cast<long>(tinfo.tfCounter) - lastTF)) * mTFInfo.second; // offset to first orbit of the aggregation interval
     mTimestampStart = mUsePrecisetimeStamp ? (mTFInfo.first + (tinfo.firstTForbit - nOrbitsOffset) * o2::constants::lhc::LHCOrbitMUS * 0.001) : tinfo.creation;
     LOGP(info, "setting time stamp reset reference to: {}, at tfCounter: {}, firstTForbit: {}, NHBFPerTF: {}, relTF: {}, nOrbitsOffset: {}", mTFInfo.first, tinfo.tfCounter, tinfo.firstTForbit, mTFInfo.second, relTF, nOrbitsOffset);
   }
