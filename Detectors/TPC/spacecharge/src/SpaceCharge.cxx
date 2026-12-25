@@ -701,9 +701,9 @@ void SpaceCharge<DataT>::calcEField(const Side side)
     for (size_t iR = 1; iR < mParamGrid.NRVertices - 1; iR++) {
       const DataT radius = getRVertex(iR, side);
       for (size_t iZ = 1; iZ < mParamGrid.NZVertices - 1; iZ++) {
-        mElectricFieldEr[side](iZ, iR, iPhi) = -1 * (mPotential[side](iZ, iR + 1, iPhi) - mPotential[side](iZ, iR - 1, iPhi)) * static_cast<DataT>(0.5) * getInvSpacingR(side);                                    // r direction
-        mElectricFieldEz[side](iZ, iR, iPhi) = -1 * (mPotential[side](iZ + 1, iR, iPhi) - mPotential[side](iZ - 1, iR, iPhi)) * static_cast<DataT>(0.5) * getInvSpacingZ(side);                                    // z direction
-        mElectricFieldEphi[side](iZ, iR, iPhi) = -1 * (mPotential[side](iZ, iR, tmpPlus) - mPotential[side](iZ, iR, tmpMinus)) * static_cast<DataT>(0.5) * getInvSpacingPhi(side) / radius;                        // phi direction
+        mElectricFieldEr[side](iZ, iR, iPhi) = -1 * (mPotential[side](iZ, iR + 1, iPhi) - mPotential[side](iZ, iR - 1, iPhi)) * static_cast<DataT>(0.5) * getInvSpacingR(side);             // r direction
+        mElectricFieldEz[side](iZ, iR, iPhi) = -1 * (mPotential[side](iZ + 1, iR, iPhi) - mPotential[side](iZ - 1, iR, iPhi)) * static_cast<DataT>(0.5) * getInvSpacingZ(side);             // z direction
+        mElectricFieldEphi[side](iZ, iR, iPhi) = -1 * (mPotential[side](iZ, iR, tmpPlus) - mPotential[side](iZ, iR, tmpMinus)) * static_cast<DataT>(0.5) * getInvSpacingPhi(side) / radius; // phi direction
       }
     }
 
@@ -716,8 +716,8 @@ void SpaceCharge<DataT>::calcEField(const Side side)
     for (size_t iR = 0; iR < mParamGrid.NRVertices; iR += mParamGrid.NRVertices - 1) {
       const DataT radius = getRVertex(iR, side);
       for (size_t iZ = 1; iZ < mParamGrid.NZVertices - 1; iZ++) {
-        mElectricFieldEz[side](iZ, iR, iPhi) = -1 * (mPotential[side](iZ + 1, iR, iPhi) - mPotential[side](iZ - 1, iR, iPhi)) * static_cast<DataT>(0.5) * getInvSpacingZ(side);                                    // z direction
-        mElectricFieldEphi[side](iZ, iR, iPhi) = -1 * (mPotential[side](iZ, iR, tmpPlus) - mPotential[side](iZ, iR, tmpMinus)) * static_cast<DataT>(0.5) * getInvSpacingPhi(side) / radius;                        // phi direction
+        mElectricFieldEz[side](iZ, iR, iPhi) = -1 * (mPotential[side](iZ + 1, iR, iPhi) - mPotential[side](iZ - 1, iR, iPhi)) * static_cast<DataT>(0.5) * getInvSpacingZ(side);             // z direction
+        mElectricFieldEphi[side](iZ, iR, iPhi) = -1 * (mPotential[side](iZ, iR, tmpPlus) - mPotential[side](iZ, iR, tmpMinus)) * static_cast<DataT>(0.5) * getInvSpacingPhi(side) / radius; // phi direction
       }
     }
 
@@ -730,8 +730,8 @@ void SpaceCharge<DataT>::calcEField(const Side side)
     for (size_t iR = 1; iR < mParamGrid.NRVertices - 1; ++iR) {
       const DataT radius = getRVertex(iR, side);
       for (size_t iZ = 0; iZ < mParamGrid.NZVertices; iZ += mParamGrid.NZVertices - 1) {
-        mElectricFieldEr[side](iZ, iR, iPhi) = -1 * (mPotential[side](iZ, iR + 1, iPhi) - mPotential[side](iZ, iR - 1, iPhi)) * static_cast<DataT>(0.5) * getInvSpacingR(side);                                    // r direction
-        mElectricFieldEphi[side](iZ, iR, iPhi) = -1 * (mPotential[side](iZ, iR, tmpPlus) - mPotential[side](iZ, iR, tmpMinus)) * static_cast<DataT>(0.5) * getInvSpacingPhi(side) / radius;                        // phi direction
+        mElectricFieldEr[side](iZ, iR, iPhi) = -1 * (mPotential[side](iZ, iR + 1, iPhi) - mPotential[side](iZ, iR - 1, iPhi)) * static_cast<DataT>(0.5) * getInvSpacingR(side);             // r direction
+        mElectricFieldEphi[side](iZ, iR, iPhi) = -1 * (mPotential[side](iZ, iR, tmpPlus) - mPotential[side](iZ, iR, tmpMinus)) * static_cast<DataT>(0.5) * getInvSpacingPhi(side) / radius; // phi direction
       }
     }
 
@@ -805,6 +805,9 @@ void SpaceCharge<DataT>::calcGlobalDistCorrIterative(const DistCorrInterpolator<
   const bool useScaling = scSCale && (scale != 0);
   const DistCorrInterpolator<DataT>* scSCaleInterpolator = useScaling ? ((type == Type::Distortions) ? &scSCale->mInterpolatorGlobalCorr[side] : &scSCale->mInterpolatorGlobalDist[side]) : nullptr;
 
+  // in single precision the rounding can keep the iteration from converging: a vertex is also solved if the last position is close to it
+  const DataT maxDistance = 20 * diffCorr;
+
   unsigned long nNotConverged = 0;
   unsigned long nOutside = 0;
 #pragma omp parallel for num_threads(sNThreads) reduction(+ : nNotConverged, nOutside)
@@ -829,6 +832,30 @@ void SpaceCharge<DataT>::calcGlobalDistCorrIterative(const DistCorrInterpolator<
           DataT distance = std::numeric_limits<DataT>::max();     // distance of the last corrected position to the vertex
           InversionStatus status = InversionStatus::NotConverged; // status of the iteration
         };
+
+        // interpolated global correction (dphi: in rad) including the object used for scaling
+        const auto getGlobalCorrection = [&](const DataT zPos, const DataT rPos, const DataT phiPos, DataT& corrdZ, DataT& corrdR, DataT& corrPhi) {
+          DataT globCorrdZ, globCorrdR, globCorrdRPhi;
+          globCorr.evalDistCorr(zPos, rPos, phiPos, globCorrdZ, globCorrdR, globCorrdRPhi);
+          DataT scaleCorrdZ = 0;
+          DataT scaleCorrdR = 0;
+          DataT scaleCorrdRPhi = 0;
+          if (useScaling) {
+            scSCaleInterpolator->evalDistCorr(zPos, rPos, phiPos, scaleCorrdZ, scaleCorrdR, scaleCorrdRPhi);
+          }
+
+          corrdR = globCorrdR;
+          corrPhi = 0;
+          corrdZ = globCorrdZ;
+          if (useScaling) {
+            corrdR += scale * scaleCorrdR;
+            corrPhi = scale * scaleCorrdRPhi;
+            corrdZ += scale * scaleCorrdZ;
+          }
+          corrPhi += globCorrdRPhi;
+          corrPhi /= rPos;
+        };
+
         const auto iterate = [&](const DataT stepFactor, const int nIter, const DataT maxZBehindCE) {
           Result res;
           DataT stepR = 0;
@@ -853,35 +880,11 @@ void SpaceCharge<DataT>::calcGlobalDistCorrIterative(const DistCorrInterpolator<
             }
 
             // interpolate global correction at new point and calculate position of global correction
-            DataT globCorrdZ, globCorrdR, globCorrdRPhi;
-            globCorr.evalDistCorr(zCurrPos, rCurrPos, phiCurrPos, globCorrdZ, globCorrdR, globCorrdRPhi);
-            DataT scaleCorrdZ = 0;
-            DataT scaleCorrdR = 0;
-            DataT scaleCorrdRPhi = 0;
-            if (useScaling) {
-              scSCaleInterpolator->evalDistCorr(zCurrPos, rCurrPos, phiCurrPos, scaleCorrdZ, scaleCorrdR, scaleCorrdRPhi);
-            }
-
-            res.corrdR = globCorrdR;
-            if (useScaling) {
-              res.corrdR += scale * scaleCorrdR;
-            }
-            const DataT rNewPos = rCurrPos + res.corrdR;
-
             DataT corrPhi = 0;
-            if (useScaling) {
-              corrPhi = scale * scaleCorrdRPhi;
-            }
-            corrPhi += globCorrdRPhi;
-            corrPhi /= rCurrPos;
-
+            getGlobalCorrection(zCurrPos, rCurrPos, phiCurrPos, res.corrdZ, res.corrdR, corrPhi);
+            const DataT rNewPos = rCurrPos + res.corrdR;
             res.corrdRPhi = corrPhi * rNewPos; // normalize to new r coordinate
             const DataT phiNewPos = phiCurrPos + corrPhi;
-
-            res.corrdZ = globCorrdZ;
-            if (useScaling) {
-              res.corrdZ += scale * scaleCorrdZ;
-            }
             const DataT zNewPos = zCurrPos + res.corrdZ;
             res.distance = std::max(std::abs(radius - rNewPos), std::max(std::abs(z - zNewPos), std::abs(phi - phiNewPos) * radius));
 
@@ -895,8 +898,8 @@ void SpaceCharge<DataT>::calcGlobalDistCorrIterative(const DistCorrInterpolator<
             const DataT diffCorrdRZ = std::abs(res.corrdZ - lastCorrdZ);
             const DataT diffCorrdRPhi = std::abs(res.corrdRPhi - lastCorrdRPhi);
 
-            // stop algorithm if converged
-            if (diffCorrdR < diffCorr && diffCorrdRZ < diffCorr && diffCorrdRPhi < diffCorr) {
+            // stop algorithm if converged. With smaller steps two equal corrections do not mean that the vertex was reached
+            if (diffCorrdR < diffCorr && diffCorrdRZ < diffCorr && diffCorrdRPhi < diffCorr && (stepFactor == 1 || res.distance < maxDistance)) {
               res.status = InversionStatus::Converged;
               break;
             }
@@ -908,14 +911,29 @@ void SpaceCharge<DataT>::calcGlobalDistCorrIterative(const DistCorrInterpolator<
           return res;
         };
 
-        // converged, or already at the vertex: in single precision the rounding can keep the iteration from converging
-        const auto isSolved = [diffCorr](const Result& res) { return (res.status == InversionStatus::Converged) || (res.distance < 20 * diffCorr); };
+        // converged, or already at the vertex
+        const auto isSolved = [maxDistance](const Result& res) { return (res.status == InversionStatus::Converged) || (res.distance < maxDistance); };
+
+        // distance to the vertex after applying first the result as it is stored and then the global correction
+        const auto getResidual = [&](const Result& res) {
+          const DataT rPos = radius - res.corrdR;
+          DataT corrdZ = 0;
+          DataT corrdR = 0;
+          DataT corrPhi = 0;
+          getGlobalCorrection(z - res.corrdZ, rPos, phi - res.corrdRPhi / radius, corrdZ, corrdR, corrPhi);
+          const DataT diffR = rPos + corrdR - radius;
+          const DataT diffZ = corrdZ - res.corrdZ;
+          const DataT diffRPhi = (corrPhi - res.corrdRPhi / radius) * radius;
+          const DataT residual = std::sqrt(diffR * diffR + diffZ * diffZ + diffRPhi * diffRPhi);
+          return std::isfinite(residual) ? residual : std::numeric_limits<DataT>::max();
+        };
 
         Result result = iterate(1, maxIter, 0);
         if (!isSolved(result)) {
           // the iteration oscillates where the map is steep, or a step was too large and left the volume: repeat with smaller steps
           const Result resultSmallSteps = iterate(INVERSIONSMALLSTEP, 2 * maxIter, getMaxZBehindCE(side));
-          if (isSolved(resultSmallSteps) || !(resultSmallSteps.distance >= result.distance)) {
+          // without a solution the result which fits better is used
+          if (isSolved(resultSmallSteps) || (getResidual(resultSmallSteps) < getResidual(result))) {
             result = resultSmallSteps;
           }
           nNotConverged += !isSolved(result) && (result.status == InversionStatus::NotConverged);
@@ -1102,6 +1120,9 @@ void SpaceCharge<DataT>::calcGlobalDistCorrIterativeLinearCartesian(const DistCo
     initContainer(mGlobalCorrdRPhi[side], true);
   }
 
+  // in single precision the rounding can keep the iteration from converging: a vertex is also solved if the last position is close to it
+  const DataT maxDistance = 20 * diffCorr;
+
   unsigned long nNotConverged = 0;
   unsigned long nOutside = 0;
 #pragma omp parallel for num_threads(sNThreads) reduction(+ : nNotConverged, nOutside)
@@ -1124,6 +1145,30 @@ void SpaceCharge<DataT>::calcGlobalDistCorrIterativeLinearCartesian(const DistCo
           DataT distance = std::numeric_limits<DataT>::max();     // distance of the last corrected position to the vertex
           InversionStatus status = InversionStatus::NotConverged; // status of the iteration
         };
+
+        // interpolated global correction including the object used for scaling
+        const auto getGlobalCorrection = [&](const DataT xPos, const DataT yPos, const DataT zPos, DataT& corrX, DataT& corrY, DataT& corrZ) {
+          const auto evaluate = [&](const SpaceCharge<DataT>& sc, DataT& dX, DataT& dY, DataT& dZ) {
+            if (type == Type::Distortions) {
+              sc.getCorrections(xPos, yPos, zPos, side, dX, dY, dZ);
+            } else if (sc.mUseAnaDistCorr || (getSide(zPos) == side)) {
+              sc.getDistortions(xPos, yPos, zPos, side, dX, dY, dZ);
+            } else {
+              sc.getDistortionsFromMap(xPos, yPos, zPos, side, dX, dY, dZ); // behind the central electrode: extrapolate, getDistortions() uses z = 0
+            }
+          };
+          evaluate(*this, corrX, corrY, corrZ);
+          if (scSCale && scale != 0) {
+            DataT corrXScale = 0;
+            DataT corrYScale = 0;
+            DataT corrZScale = 0;
+            evaluate(*scSCale, corrXScale, corrYScale, corrZScale);
+            corrX += scale * corrXScale;
+            corrY += scale * corrYScale;
+            corrZ += scale * corrZScale;
+          }
+        };
+
         const auto iterate = [&](const DataT stepFactor, const int nIter, const DataT maxZBehindCE) {
           Result res;
           DataT stepX = 0;
@@ -1146,17 +1191,7 @@ void SpaceCharge<DataT>::calcGlobalDistCorrIterativeLinearCartesian(const DistCo
             DataT corrX = 0;
             DataT corrY = 0;
             DataT corrZ = 0;
-            (type == Type::Distortions) ? getCorrections(xCurrPos, yCurrPos, zCurrPos, side, corrX, corrY, corrZ) : getDistortions(xCurrPos, yCurrPos, zCurrPos, side, corrX, corrY, corrZ);
-
-            if (scSCale && scale != 0) {
-              DataT corrXScale = 0;
-              DataT corrYScale = 0;
-              DataT corrZScale = 0;
-              (type == Type::Distortions) ? scSCale->getCorrections(xCurrPos, yCurrPos, zCurrPos, side, corrXScale, corrYScale, corrZScale) : scSCale->getDistortions(xCurrPos, yCurrPos, zCurrPos, side, corrXScale, corrYScale, corrZScale);
-              corrX += scale * corrXScale;
-              corrY += scale * corrYScale;
-              corrZ += scale * corrZScale;
-            }
+            getGlobalCorrection(xCurrPos, yCurrPos, zCurrPos, corrX, corrY, corrZ);
 
             // check for convergence
             const DataT diffCorrX = std::abs(corrX - res.lastCorrX);
@@ -1174,8 +1209,8 @@ void SpaceCharge<DataT>::calcGlobalDistCorrIterativeLinearCartesian(const DistCo
             const DataT zNewPos = zCurrPos + corrZ;
             res.distance = std::max(std::abs(x - xNewPos), std::max(std::abs(y - yNewPos), std::abs(z - zNewPos)));
 
-            // stop algorithm if converged
-            if ((diffCorrX < diffCorr) && (diffCorrY < diffCorr) && (diffCorrZ < diffCorr)) {
+            // stop algorithm if converged. With smaller steps two equal corrections do not mean that the vertex was reached
+            if ((diffCorrX < diffCorr) && (diffCorrY < diffCorr) && (diffCorrZ < diffCorr) && (stepFactor == 1 || res.distance < maxDistance)) {
               res.status = InversionStatus::Converged;
               break;
             }
@@ -1188,54 +1223,85 @@ void SpaceCharge<DataT>::calcGlobalDistCorrIterativeLinearCartesian(const DistCo
           return res;
         };
 
-        // converged, or already at the vertex: in single precision the rounding can keep the iteration from converging
-        const auto isSolved = [diffCorr](const Result& res) { return (res.status == InversionStatus::Converged) || (res.distance < 20 * diffCorr); };
+        // converged, or already at the vertex
+        const auto isSolved = [maxDistance](const Result& res) { return (res.status == InversionStatus::Converged) || (res.distance < maxDistance); };
+
+        // convert the last correction to the values in r, rphi and z which are stored
+        const auto getStoredValues = [&](const Result& res, DataT& corrdR, DataT& corrdRPhi, DataT& corrdZ) {
+          const DataT lastCorrX = res.lastCorrX;
+          const DataT lastCorrY = res.lastCorrY;
+          corrdZ = -res.lastCorrZ;
+          const DataT lastX = res.lastX;
+          const DataT lastY = res.lastY;
+
+          const DataT xNew = lastX + lastCorrX;
+          const DataT yNew = lastY + lastCorrY;
+          const DataT radiusNew = getRadiusFromCartesian(xNew, yNew);
+          corrdR = -(radiusNew - getRadiusFromCartesian(lastX, lastY));
+
+          DataT phiNew = getPhiFromCartesian(xNew, yNew);
+          o2::math_utils::detail::bringTo02PiGen(phiNew);
+
+          DataT phiLast = getPhiFromCartesian(lastX, lastY);
+          o2::math_utils::detail::bringTo02PiGen(phiLast);
+
+          DataT deltaPhi = (phiNew - phiLast);
+          // handle edge cases
+          if (deltaPhi > PI) {
+            deltaPhi -= 2 * PI;
+          } else if (deltaPhi < -PI) {
+            deltaPhi += 2 * PI;
+          }
+          corrdRPhi = -deltaPhi * radiusNew;
+        };
+
+        // distance to the vertex after applying first the result as it is stored and then the global correction
+        const auto getResidual = [&](const Result& res) {
+          DataT corrdR = 0;
+          DataT corrdRPhi = 0;
+          DataT corrdZ = 0;
+          getStoredValues(res, corrdR, corrdRPhi, corrdZ);
+          const DataT rPos = radius + corrdR;
+          const DataT phiPos = phi + corrdRPhi / radius;
+          const DataT xPos = getXFromPolar(rPos, phiPos);
+          const DataT yPos = getYFromPolar(rPos, phiPos);
+          const DataT zPos = z + corrdZ;
+          DataT corrX = 0;
+          DataT corrY = 0;
+          DataT corrZ = 0;
+          getGlobalCorrection(xPos, yPos, zPos, corrX, corrY, corrZ);
+          const DataT diffX = xPos + corrX - x;
+          const DataT diffY = yPos + corrY - y;
+          const DataT diffZ = zPos + corrZ - z;
+          const DataT residual = std::sqrt(diffX * diffX + diffY * diffY + diffZ * diffZ);
+          return std::isfinite(residual) ? residual : std::numeric_limits<DataT>::max();
+        };
 
         Result result = iterate(1, maxIter, 0);
         if (!isSolved(result)) {
           // the iteration oscillates where the map is steep, or a step was too large and left the volume: repeat with smaller steps
           const Result resultSmallSteps = iterate(INVERSIONSMALLSTEP, 2 * maxIter, getMaxZBehindCE(side));
-          if (isSolved(resultSmallSteps) || !(resultSmallSteps.distance >= result.distance)) {
+          // without a solution the result which fits better is used
+          if (isSolved(resultSmallSteps) || (getResidual(resultSmallSteps) < getResidual(result))) {
             result = resultSmallSteps;
           }
           nNotConverged += !isSolved(result) && (result.status == InversionStatus::NotConverged);
           nOutside += !isSolved(result) && (result.status == InversionStatus::Outside);
         }
-        const DataT lastCorrX = result.lastCorrX;
-        const DataT lastCorrY = result.lastCorrY;
-        const DataT lastCorrZ = result.lastCorrZ;
-        const DataT lastX = result.lastX;
-        const DataT lastY = result.lastY;
-
-        const DataT xNew = lastX + lastCorrX;
-        const DataT yNew = lastY + lastCorrY;
-        const DataT radiusNew = getRadiusFromCartesian(xNew, yNew);
-        const DataT corrdR = -(radiusNew - getRadiusFromCartesian(lastX, lastY));
-
-        DataT phiNew = getPhiFromCartesian(xNew, yNew);
-        o2::math_utils::detail::bringTo02PiGen(phiNew);
-
-        DataT phiLast = getPhiFromCartesian(lastX, lastY);
-        o2::math_utils::detail::bringTo02PiGen(phiLast);
-
-        DataT deltaPhi = (phiNew - phiLast);
-        // handle edge cases
-        if (deltaPhi > PI) {
-          deltaPhi -= 2 * PI;
-        } else if (deltaPhi < -PI) {
-          deltaPhi += 2 * PI;
-        }
-        const DataT corrdRPhi = -deltaPhi * radiusNew;
+        DataT corrdR = 0;
+        DataT corrdRPhi = 0;
+        DataT corrdZ = 0;
+        getStoredValues(result, corrdR, corrdRPhi, corrdZ);
 
         // set global distortions if algorithm converged or iterations exceed max numbers of iterations
         if (type == Type::Distortions) {
           mGlobalDistdR[side](iZ, iR, iPhi) = corrdR;
           mGlobalDistdRPhi[side](iZ, iR, iPhi) = corrdRPhi;
-          mGlobalDistdZ[side](iZ, iR, iPhi) = -lastCorrZ;
+          mGlobalDistdZ[side](iZ, iR, iPhi) = corrdZ;
         } else {
           mGlobalCorrdR[side](iZ, iR, iPhi) = corrdR;
           mGlobalCorrdRPhi[side](iZ, iR, iPhi) = corrdRPhi;
-          mGlobalCorrdZ[side](iZ, iR, iPhi) = -lastCorrZ;
+          mGlobalCorrdZ[side](iZ, iR, iPhi) = corrdZ;
         }
       }
     }
@@ -1378,23 +1444,26 @@ class TH3BinContent
   const double* mDataD{}; ///< bin array of a TH3D
 };
 
-/// bins of an axis which overlap with the range [low, up] and the length of the overlap
+/// bins of an axis which overlap with the range [low, up] and the weight of the overlap: its length, or the integral of r dr for the r axis (volume in cylindrical coordinates)
 struct AxisOverlap {
-  AxisOverlap(const TAxis& axis, const double low, const double up) { add(axis, low, up); }
+  AxisOverlap(const TAxis& axis, const double low, const double up, const bool isRadius = false) : weightRadius{isRadius} { add(axis, low, up); }
 
   void add(const TAxis& axis, const double low, const double up)
   {
     const int firstBin = std::max(1, axis.FindFixBin(low));
     const int lastBin = std::min(axis.GetNbins(), axis.FindFixBin(up));
     for (int bin = firstBin; bin <= lastBin; ++bin) {
-      const double overlap = std::min(up, axis.GetBinUpEdge(bin)) - std::max(low, axis.GetBinLowEdge(bin));
+      const double lowEdge = std::max(low, axis.GetBinLowEdge(bin));
+      const double upEdge = std::min(up, axis.GetBinUpEdge(bin));
+      const double overlap = upEdge - lowEdge;
       if (overlap > 1e-6 * axis.GetBinWidth(bin)) { // no contribution from bins which are only touched (rounding)
-        bins.emplace_back(bin, overlap);
+        bins.emplace_back(bin, weightRadius ? (overlap * (upEdge + lowEdge) / 2) : overlap);
       }
     }
   }
 
-  std::vector<std::pair<int, double>> bins; ///< bin number, length of the overlap
+  bool weightRadius{false};                 ///< weight with the radius
+  std::vector<std::pair<int, double>> bins; ///< bin number, weight of the overlap
 };
 } // namespace
 
@@ -1435,7 +1504,7 @@ void SpaceCharge<DataT>::fillChargeDensityFromHisto(const TAxis& axisPhiOrig, co
   const double spacingR = (rMax - rMin) / (nR - 1);
   for (int iR = 0; iR < nR; ++iR) {
     const double radius = rMin + iR * spacingR;
-    overlapR.emplace_back(axisROrig, std::max(rMin, radius - spacingR / 2), std::min(rMax, radius + spacingR / 2));
+    overlapR.emplace_back(axisROrig, std::max(rMin, radius - spacingR / 2), std::min(rMax, radius + spacingR / 2), true);
   }
 
   // z = 0 (central electrode) is the first vertex of both sides, only the bins of the same side are used
@@ -2225,22 +2294,28 @@ void SpaceCharge<DataT>::getDistortions(const DataT x, const DataT y, const Data
   if (mUseAnaDistCorr) {
     getDistortionsAnalytical(x, y, zClamped, side, distX, distY, distZ);
   } else {
-    // convert cartesian to polar
-    const DataT radius = getRadiusFromCartesian(x, y);
-    const DataT phi = getPhiFromCartesian(x, y);
-
-    DataT distR{};
-    DataT distRPhi{};
-    DataT rClamped = regulateR(radius, side);
-    getDistortionsCyl(zClamped, rClamped, phi, side, distZ, distR, distRPhi);
-
-    // Calculate distorted position
-    const DataT radiusDist = rClamped + distR;
-    const DataT phiDist = phi + distRPhi / rClamped;
-
-    distX = getXFromPolar(radiusDist, phiDist) - x; // difference between distorted and original x coordinate
-    distY = getYFromPolar(radiusDist, phiDist) - y; // difference between distorted and original y coordinate
+    getDistortionsFromMap(x, y, zClamped, side, distX, distY, distZ);
   }
+}
+
+template <typename DataT>
+void SpaceCharge<DataT>::getDistortionsFromMap(const DataT x, const DataT y, const DataT z, const Side side, DataT& distX, DataT& distY, DataT& distZ) const
+{
+  // convert cartesian to polar
+  const DataT radius = getRadiusFromCartesian(x, y);
+  const DataT phi = getPhiFromCartesian(x, y);
+
+  DataT distR{};
+  DataT distRPhi{};
+  DataT rClamped = regulateR(radius, side);
+  getDistortionsCyl(z, rClamped, phi, side, distZ, distR, distRPhi);
+
+  // Calculate distorted position
+  const DataT radiusDist = rClamped + distR;
+  const DataT phiDist = phi + distRPhi / rClamped;
+
+  distX = getXFromPolar(radiusDist, phiDist) - x; // difference between distorted and original x coordinate
+  distY = getYFromPolar(radiusDist, phiDist) - y; // difference between distorted and original y coordinate
 }
 
 template <typename DataT>
@@ -2647,8 +2722,6 @@ void SpaceCharge<DataT>::makeElectronDriftPathGif(const char* inpFile, TH2F& hDu
   can.Print(Form("%s.gif++", outName));
 }
 
-
-
 template <typename DataT>
 void SpaceCharge<DataT>::normalizeHistoQVEps0(TH3& histoIonsPhiRZ)
 {
@@ -2851,10 +2924,6 @@ void SpaceCharge<DataT>::calcDistCorr(const DataT p1r, const DataT p1phi, const 
   ddPhi += ddPhiExB;
 }
 
-
-
-
-
 template <typename DataT>
 template <typename DataTIn>
 void SpaceCharge<DataT>::setGlobalDistortionsFromFile(TFile& inpf, const Side side)
@@ -2868,8 +2937,6 @@ void SpaceCharge<DataT>::setGlobalDistortionsFromFile(TFile& inpf, const Side si
   mGlobalDistdRPhi[side].template initFromFile<DataTIn>(inpf, fmt::format("distRphi_side{}", sideName).data());
 }
 
-
-
 template <typename DataT>
 template <typename DataTIn>
 void SpaceCharge<DataT>::setGlobalCorrectionsFromFile(TFile& inpf, const Side side)
@@ -2882,15 +2949,6 @@ void SpaceCharge<DataT>::setGlobalCorrectionsFromFile(TFile& inpf, const Side si
   mGlobalCorrdZ[side].template initFromFile<DataTIn>(inpf, fmt::format("corrZ_side{}", sideName).data());
   mGlobalCorrdRPhi[side].template initFromFile<DataTIn>(inpf, fmt::format("corrRPhi_side{}", sideName).data());
 }
-
-
-
-
-
-
-
-
-
 
 template <typename DataT>
 bool SpaceCharge<DataT>::checkGridFromFile(std::string_view file, std::string_view tree)
@@ -2912,7 +2970,6 @@ bool SpaceCharge<DataT>::checkGridFromFile(std::string_view file, std::string_vi
   return true;
 }
 
-
 template <typename DataT>
 int SpaceCharge<DataT>::dumpGlobalCorrections(TFile& outf, const Side side) const
 {
@@ -2926,10 +2983,6 @@ int SpaceCharge<DataT>::dumpGlobalCorrections(TFile& outf, const Side side) cons
   const int ephi = mGlobalCorrdRPhi[side].template writeToFile<float>(outf, fmt::format("corrRPhi_side{}", sideName).data());
   return er + ez + ephi;
 }
-
-
-
-
 
 template <typename DataT>
 void SpaceCharge<DataT>::setSimNSector(const int nSectors)
@@ -2947,8 +3000,6 @@ void SpaceCharge<DataT>::unsetSimNSector()
 {
   o2::tpc::MGParameters::normalizeGridToNSector = SECTORSPERSIDE;
 }
-
-
 
 template <typename DataT>
 void SpaceCharge<DataT>::initContainer(DataContainer& data, const bool initMem)

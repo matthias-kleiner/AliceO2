@@ -1389,6 +1389,9 @@ class SpaceCharge
   /// \return returns how far the second try of the inversion can go behind the central electrode, where the maps are extrapolated (one z bin): vertices next to the electrode can have their solution there
   DataT getMaxZBehindCE(const Side side) const { return std::abs(getGridSpacingZ(side)); }
 
+  /// get the global distortions for given coordinate from the map without limiting z to the side: behind the central electrode the map is extrapolated
+  void getDistortionsFromMap(const DataT x, const DataT y, const DataT z, const Side side, DataT& distX, DataT& distY, DataT& distZ) const;
+
   /// print the number of vertices for which the inversion of the global corrections (distortions) failed
   void reportInversion(const unsigned long nNotConverged, const unsigned long nOutside, const Type type, const Side side) const;
 

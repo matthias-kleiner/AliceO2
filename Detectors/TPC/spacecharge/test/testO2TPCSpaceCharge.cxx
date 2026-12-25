@@ -21,6 +21,7 @@
 #include "TPCSpaceCharge/PoissonSolver.h"
 #include "TMemFile.h"
 #include "TH3F.h"
+#include "TH3D.h"
 #include <memory>
 #include <random>
 #include <cmath>
@@ -357,7 +358,9 @@ BOOST_AUTO_TEST_CASE(SpaceCharge_densityFromHistoPosition_test)
       for (int iPhi = 0; iPhi < nPhi; ++iPhi) {
         for (int iR = 1; iR < nVertices - 1; ++iR) {
           for (int iZ = 1; iZ < nVertices - 1; ++iZ) {
-            maxDiff = std::max(maxDiff, std::abs(sc.getDensity(iZ, iR, iPhi, side) - density(sc.getPhiVertex(iPhi, side), sc.getRVertex(iR, side), sc.getZVertex(iZ, side))));
+            const DataT diff = std::abs(sc.getDensity(iZ, iR, iPhi, side) - density(sc.getPhiVertex(iPhi, side), sc.getRVertex(iR, side), sc.getZVertex(iZ, side)));
+            BOOST_REQUIRE(std::isfinite(diff));
+            maxDiff = std::max(maxDiff, diff);
           }
         }
       }
@@ -432,7 +435,9 @@ BOOST_AUTO_TEST_CASE(SpaceCharge_invertSteepCorrections_test)
             const DataT distZ = sc.getGlobalDistZ(iZ, iR, iPhi, side);
             DataT corrZ, corrR, corrRPhi;
             sc.getCorrectionsCyl(sc.getZVertex(iZ, side) + distZ, r + distR, sc.getPhiVertex(iPhi, side), side, corrZ, corrR, corrRPhi);
-            maxResidual = std::max({maxResidual, std::abs(distR + corrR), std::abs(distZ + corrZ)});
+            const DataT residual = std::max({std::abs(distR + corrR), std::abs(distZ + corrZ), std::abs(sc.getGlobalDistRPhi(iZ, iR, iPhi, side) + corrRPhi)});
+            BOOST_REQUIRE(std::isfinite(distR + corrR + distZ + corrZ + corrRPhi));
+            maxResidual = std::max(maxResidual, residual);
           }
         }
       }
@@ -641,6 +646,138 @@ BOOST_AUTO_TEST_CASE(SpaceCharge_scaleWithDerivativeFloat_test)
       // With the difference of the angles wrapped with 2 pi: offset 0.4 um and 0.6 um rms for phi > pi
       BOOST_CHECK_SMALL(std::abs(mean[half]), 1e-5);
       BOOST_CHECK_SMALL(rms[half], 4e-5);
+    }
+  }
+}
+
+/// solution of the inversion behind the central electrode, where the map is extrapolated: linear distortions (corrections) in z for which the inverse is known
+template <typename T>
+void checkInversionBehindCE()
+{
+  const int nZ = 65;
+  for (const auto side : {Side::A, Side::C}) {
+    const T sign = (side == Side::A) ? 1 : -1;
+    const auto shift = [sign](int, T, T, T gz, T& dx, T& dy, T& dz) {
+      dx = 0;
+      dy = 0;
+      dz = sign * (5 + 0.2 * std::abs(gz));
+    };
+    for (const bool cartesian : {false, true}) {
+      for (const bool invertDistortions : {false, true}) {
+        SpaceCharge<T> sc(0, nZ, 65, 18);
+        if (invertDistortions) {
+          sc.setGlobalDistortions(shift, side);
+          cartesian ? sc.calcGlobalCorrWithGlobalDistIterativeLinearCartesian(side) : sc.calcGlobalCorrWithGlobalDistIterative(side);
+        } else {
+          sc.setGlobalCorrections(shift, side);
+          cartesian ? sc.calcGlobalDistWithGlobalCorrIterativeLinearCartesian(side) : sc.calcGlobalDistWithGlobalCorrIterative(side);
+        }
+        T maxDiff = 0;
+        for (int iR : {5, 32, 60}) {
+          for (int iZ = 0; iZ < nZ; ++iZ) { // first vertex: extrapolated from the next three
+            const T absZ = std::abs(sc.getZVertex(iZ, side));
+            const T expected = -sign * (5 + 0.2 * (absZ - 5) / 1.2);
+            const T diffZ = std::abs((invertDistortions ? sc.getGlobalCorrZ(iZ, iR, 3, side) : sc.getGlobalDistZ(iZ, iR, 3, side)) - expected);
+            const T diffR = std::abs(invertDistortions ? sc.getGlobalCorrR(iZ, iR, 3, side) : sc.getGlobalDistR(iZ, iR, 3, side));
+            const T diffRPhi = std::abs(invertDistortions ? sc.getGlobalCorrRPhi(iZ, iR, 3, side) : sc.getGlobalDistRPhi(iZ, iR, 3, side));
+            BOOST_REQUIRE(std::isfinite(diffZ + diffR + diffRPhi));
+            maxDiff = std::max({maxDiff, diffZ, diffR, diffRPhi});
+          }
+        }
+        BOOST_CHECK_SMALL(maxDiff, static_cast<T>(5e-3));
+      }
+    }
+  }
+}
+
+BOOST_AUTO_TEST_CASE(SpaceCharge_invertBehindCE_test)
+{
+  SC::setNThreads(4);
+  SpaceCharge<float>::setNThreads(4);
+  checkInversionBehindCE<double>();
+  checkInversionBehindCE<float>();
+}
+
+/// second try of the inversion with smaller steps: the result must not be worse than the one with the normal steps. The global corrections are given in units of the radial grid spacing at the
+/// vertices next to the tested one: 0 to 5 vertices inside of it, constant outside of this range
+BOOST_AUTO_TEST_CASE(SpaceCharge_invertSecondTry_test)
+{
+  SC::setNThreads(4);
+  const int nR = 257;
+  const int iRTest = 128;
+  const Side side = Side::A;
+  const DataT nan = std::numeric_limits<DataT>::quiet_NaN();
+  struct Map {
+    std::array<DataT, 9> corr; ///< corrections
+    int maxIter;               ///< maximum number of iterations
+    DataT maxResidual;         ///< in cm
+  };
+  const std::vector<Map> maps{
+    {{5, 5, 5, 3.005, 3, 3, 3, 3, 3}, 100, 0.01}, // the same correction for several steps, but not at the solution
+    {{8, 8, 8, 8, nan, 0, 0, 0, 0}, 100, 10},     // no value on the way: only has to be finite
+    {{5, 4.5, 4, 4, 4.5, 5, 5, 5, 5}, 1, 0.01}};  // both tries fail, the first one has the right value
+  for (const auto& map : maps) {
+    for (const bool cartesian : {false, true}) {
+      SC sc(0, 17, nR, 18);
+      const DataT spacing = sc.getGridSpacingR(side);
+      sc.setGlobalCorrections([&](int, DataT gx, DataT gy, DataT, DataT& gCx, DataT& gCy, DataT& gCz) {
+        const DataT r = std::sqrt(gx * gx + gy * gy);
+        const int index = std::clamp(static_cast<int>(std::lround((sc.getRVertex(iRTest, side) - r) / spacing)), 0, 8);
+        gCx = map.corr[index] * spacing * gx / r;
+        gCy = map.corr[index] * spacing * gy / r;
+        gCz = 0;
+      },
+                              side);
+      cartesian ? sc.calcGlobalDistWithGlobalCorrIterativeLinearCartesian(side, nullptr, 0, map.maxIter) : sc.calcGlobalDistWithGlobalCorrIterative(side, nullptr, 0, map.maxIter);
+      const DataT distR = sc.getGlobalDistR(8, iRTest, 0, side);
+      DataT corrZ, corrR, corrRPhi;
+      sc.getCorrectionsCyl(sc.getZVertex(8, side), sc.getRVertex(iRTest, side) + distR, 0, side, corrZ, corrR, corrRPhi);
+      BOOST_REQUIRE(std::isfinite(distR));
+      BOOST_REQUIRE(std::isfinite(corrR));
+      BOOST_CHECK_SMALL(distR + corrR, map.maxResidual);
+    }
+  }
+}
+
+/// density from a histogram: the charge in the cells around the vertices (volume in cylindrical coordinates) has to be the charge in the histogram, also at the edges
+BOOST_AUTO_TEST_CASE(SpaceCharge_densityFromHistoCharge_test)
+{
+  SC::setNThreads(4);
+  const int nVertices = 17;
+  const int nPhi = 36;
+  std::mt19937 gen(42);
+  for (const int nBins : {10, 16, 50}) { // fewer and more bins than vertices
+    TH3D h("h", "", nBins, 0, 2 * M_PI, nBins, 83.5, 254.5, 2 * nBins, -249.525, 249.525);
+    std::array<DataT, SIDES> charge{};
+    for (int iPhi = 0; iPhi <= nBins + 1; ++iPhi) {
+      for (int iR = 0; iR <= nBins + 1; ++iR) {
+        for (int iZ = 0; iZ <= 2 * nBins + 1; ++iZ) {
+          const DataT value = (gen() % 1000) / 1000.;
+          h.SetBinContent(iPhi, iR, iZ, value); // underflow and overflow bins are filled, but must not be used
+          if (iPhi > 0 && iPhi <= nBins && iR > 0 && iR <= nBins && iZ > 0 && iZ <= 2 * nBins) {
+            const auto* axisR = h.GetYaxis();
+            charge[(iZ > nBins) ? Side::A : Side::C] += value * h.GetXaxis()->GetBinWidth(iPhi) * h.GetZaxis()->GetBinWidth(iZ) * (std::pow(axisR->GetBinUpEdge(iR), 2) - std::pow(axisR->GetBinLowEdge(iR), 2)) / 2;
+          }
+        }
+      }
+    }
+    SC sc(0, nVertices, nVertices, nPhi);
+    sc.fillChargeDensityFromHisto(h);
+    const DataT dR = (254.5 - 83.5) / (nVertices - 1);
+    const DataT dZ = 249.525 / (nVertices - 1);
+    for (const auto side : {Side::A, Side::C}) {
+      DataT sum = 0;
+      for (int iPhi = 0; iPhi < nPhi; ++iPhi) {
+        for (int iR = 0; iR < nVertices; ++iR) {
+          const DataT rLow = std::max(83.5, 83.5 + (iR - 0.5) * dR);
+          const DataT rUp = std::min(254.5, 83.5 + (iR + 0.5) * dR);
+          for (int iZ = 0; iZ < nVertices; ++iZ) {
+            const DataT width = (iZ == 0 || iZ == nVertices - 1) ? (dZ / 2) : dZ;
+            sum += sc.getDensity(iZ, iR, iPhi, side) * (2 * M_PI / nPhi) * width * (rUp * rUp - rLow * rLow) / 2;
+          }
+        }
+      }
+      BOOST_CHECK_CLOSE(sum, charge[side], 1e-4); // in %
     }
   }
 }
