@@ -73,6 +73,8 @@ struct MatchTPCITSParams : public o2::conf::ConfigurableParamHelper<MatchTPCITSP
 
   float globalTimeExtraErrorMUS = 0.; ///< extra error to add to global time estimate
 
+  bool refitTPCInward = false; ///< refit the TPC part of the matched track inward with the time of the match before adding the ITS clusters
+
   //___________________ AfterBurner params
   int requireToReachLayerAB = 5;   ///< AB tracks should reach at least this layer from above
   int lowestLayerAB = 3;           ///< lowest layer to reach in AfterBurner

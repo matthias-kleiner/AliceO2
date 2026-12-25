@@ -22,6 +22,7 @@
 
 #include <Rtypes.h>
 #include <array>
+#include <atomic>
 #include <deque>
 #include <vector>
 #include <string>
@@ -538,6 +539,7 @@ class MatchTPCITS
   void doMatching(int sec);
 
   bool refitTPCInward(o2::track::TrackParCov& trcIn, float& chi2, float xTgt, int trcID, float timeTB) const;
+  bool refitTPCSeedInward(o2::track::TrackParCov& trc, const TrackLocTPC& tTPC, float timeMUS) const;
 
   void selectBestMatches();
   bool validateTPCMatch(int iTPC);
@@ -679,6 +681,8 @@ class MatchTPCITS
   float mLumiCTP{-1};
 
   std::unique_ptr<o2::gpu::GPUO2InterfaceRefit> mTPCRefitter; ///< TPC refitter used for TPC tracks refit during the reconstruction
+  std::atomic<unsigned int> mNTPCInwardRefits{0};             ///< inward refits of the TPC part of matched tracks in this TF
+  std::atomic<unsigned int> mNTPCInwardRefitsFailed{0};       ///< failed ones, for them the TPC track of the tracking is used
 
   o2::BunchFilling mBunchFilling;
   std::array<int16_t, o2::constants::lhc::LHCMaxBunches> mClosestBunchAbove; // closest filled bunch from above

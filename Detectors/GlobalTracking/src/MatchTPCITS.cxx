@@ -1507,6 +1507,8 @@ void MatchTPCITS::refitWinners(pmr::vector<o2::dataformats::TrackTPCITS>& matche
   mWinnerChi2Refit.resize(mITSWork.size(), -1.f);
   int nToFit = (int)tpcToFit.size();
   unsigned int nFailedRefit{0};
+  mNTPCInwardRefits = 0;
+  mNTPCInwardRefitsFailed = 0;
 
 #ifdef WITH_OPENMP
 #pragma omp parallel for schedule(dynamic) num_threads(mNThreads) \
@@ -1522,6 +1524,9 @@ void MatchTPCITS::refitWinners(pmr::vector<o2::dataformats::TrackTPCITS>& matche
     }
   }
   LOGP(info, "Failed {} TPC-ITS refits out of {}", nFailedRefit, nToFit);
+  if (mParams->refitTPCInward) {
+    LOGP(info, "Failed {} inward refits of the TPC part out of {}", mNTPCInwardRefitsFailed.load(), mNTPCInwardRefits.load());
+  }
 
   // suppress tracks failed on refit and fill calib/debug data (if needed)
   int last = nToFit;
@@ -1685,6 +1690,23 @@ bool MatchTPCITS::refitTrackTPCITS(int slot, int iTPC, int& iITS, pmr::vector<o2
       return false;
     }
     timeC = 0.;
+  }
+
+  if (mParams->refitTPCInward && tTPC.constraint != TrackLocTPC::Constrained) {
+    // The TPC-only track was fitted for the time at which it points to z=0, so the distortions of its clusters were corrected at a wrong z.
+    // Not refitted: tracks with the time known before the matching (Constrained), i.e. those crossing the central electrode, which were fitted with the right time,
+    // TPC-TRD tracks, which are refitted with their time in the TRD tracking, and TPC-TOF tracks, which are refitted only if this was requested in the TOF matching.
+    mNTPCInwardRefits++;
+    o2::track::TrackParCov trcIn;
+    if (refitTPCSeedInward(trcIn, tTPC, timeC)) {
+      if (!mCompareTracksDZ) {
+        trcIn.setZ(tITS.getZ()); // as for the seed w/o refit
+      }
+      trcIn.setUserField(trfit.getUserField());
+      ((o2::track::TrackParCov&)trfit) = trcIn;
+    } else {
+      mNTPCInwardRefitsFailed++; // continue with the TPC track of the tracking
+    }
   }
 
   // refit TPC track inward into the ITS
@@ -1892,19 +1914,39 @@ bool MatchTPCITS::refitABTrack(int iITSAB, const TPCABSeed& seed, pmr::vector<o2
 }
 
 //______________________________________________
+bool MatchTPCITS::refitTPCSeedInward(o2::track::TrackParCov& trc, const TrackLocTPC& tTPC, float timeMUS) const
+{
+  // refit the clusters of the TPC track inward with the given time (in \mus from the TF start) and bring the result to the frame of the seed tTPC
+  float chi2 = 0.f;
+  if (!refitTPCInward(trc, chi2, o2::constants::geom::XTPCInnerRef, tTPC.sourceID, timeMUS * mTPCTBinMUSInv)) {
+    return false;
+  }
+  // the same corrections as for the TPC tracks in addTPCSeed
+  const auto& trackTune = TrackTuneParams::Instance();
+  if (trackTune.useTPCInnerCorr) {
+    trc.updateParams(trackTune.tpcParInner);
+  }
+  if (trackTune.tpcCovInnerType != TrackTuneParams::AddCovType::Disable) {
+    trc.updateCov(mCovDiagInner, trackTune.tpcCovInnerType == TrackTuneParams::AddCovType::WithCorrelations);
+  }
+  return trc.rotate(tTPC.getAlpha()) && o2::base::Propagator::Instance()->PropagateToXBxByBz(trc, tTPC.getX(), MaxSnp, 2., mUseMatCorrFlag);
+}
+
+//______________________________________________
 bool MatchTPCITS::refitTPCInward(o2::track::TrackParCov& trcIn, float& chi2, float xTgt, int trcID, float timeTB) const
 {
   // inward refit
   const auto& tpcTrOrig = mTPCTracksArray[trcID];
 
   trcIn = tpcTrOrig.getOuterParam();
+  trcIn.setPID(tpcTrOrig.getPID(), true);
   chi2 = 0;
 
   auto propagator = o2::base::Propagator::Instance();
   int retVal = mTPCRefitter->RefitTrackAsTrackParCov(trcIn, tpcTrOrig.getClusterRef(), timeTB, &chi2, false, true); // inward refit with matrix reset
   if (retVal < 0) {
-    LOG(warning) << "Refit failed";
-    LOG(warning) << trcIn.asString();
+    LOG(debug) << "Refit failed";
+    LOG(debug) << trcIn.asString();
     return false;
   }
   //
