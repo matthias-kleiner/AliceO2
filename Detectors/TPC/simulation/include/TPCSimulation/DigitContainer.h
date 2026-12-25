@@ -95,6 +95,9 @@ class DigitContainer
   /// Must be called after the CDBInterface is configured; fillOutputContainer calls it lazily otherwise
   void updateCalibrations();
 
+  /// \return Dead channel map which is applied to the digits, nullptr if it is not used. Valid after updateCalibrations()
+  const CalDet<bool>* getDeadMap() const { return mDeadMap; }
+
  private:
   TimeBin mFirstTimeBin = 0;                                  ///< First time bin to consider
   TimeBin mEffectiveTimeBin = 0;                              ///< Effective time bin of that digit

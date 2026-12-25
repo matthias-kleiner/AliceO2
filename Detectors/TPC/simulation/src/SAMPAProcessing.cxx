@@ -47,7 +47,7 @@ void SAMPAProcessing::updateParameters(float vdrift)
   mVDrift = vdrift > 0 ? vdrift : mGasParam->DriftV;
 }
 
-float SAMPAProcessing::getPedestalShift(const CalPad& pedestals, const CalPad& pedestalsCRU, const int sector, const GEMstack stack)
+float SAMPAProcessing::getPedestalShift(const CalPad& pedestals, const CalPad& pedestalsCRU, const int sector, const GEMstack stack, const CalDet<bool>* deadMap)
 {
   constexpr float MaskedPedestal = 1000.f; // bad pads have a pedestal of 1023 in the CRU
   const auto& mapper = Mapper::instance();
@@ -55,6 +55,9 @@ float SAMPAProcessing::getPedestalShift(const CalPad& pedestals, const CalPad& p
   shift.reserve(Mapper::getNumberOfPads(stack));
   for (int pad = 0; pad < Mapper::getPadsInSector(); ++pad) {
     if (CRU(mapper.getCRU(Sector(sector), pad)).gemStack() != stack) {
+      continue;
+    }
+    if (deadMap && deadMap->getValue(sector, pad)) {
       continue;
     }
     const float pedestalCRU = pedestalsCRU.getValue(sector, pad);
@@ -70,7 +73,7 @@ float SAMPAProcessing::getPedestalShift(const CalPad& pedestals, const CalPad& p
   return *median;
 }
 
-void SAMPAProcessing::checkPedestals(const int sector) const
+void SAMPAProcessing::checkPedestals(const int sector, const CalDet<bool>* deadMap) const
 {
   // the other modes do not subtract the pedestals
   const auto mode = mEleParam->DigiMode;
@@ -79,7 +82,7 @@ void SAMPAProcessing::checkPedestals(const int sector) const
   }
   constexpr float MaxShift = 20.f; // good objects: < 1 ADC, empty or doubled ones: > 70 ADC
   for (int stack = 0; stack < GEMSTACKSPERSECTOR; ++stack) {
-    const float shift = getPedestalShift(*mPedestalMap, *mPedestalMapCRU, sector, static_cast<GEMstack>(stack));
+    const float shift = getPedestalShift(*mPedestalMap, *mPedestalMapCRU, sector, static_cast<GEMstack>(stack), deadMap);
     if (!(shift < MaxShift)) {
       LOGP(fatal, "Pedestals of sector {}, GEM stack {} differ by {:.1f} ADC from the ones subtracted in the CRU, all signals would be shifted. Check the object {} for the time stamp of this simulation",
            sector, stack, shift, CDBTypeMap.at(CDBType::CalPedestalNoise));

@@ -167,6 +167,11 @@ BOOST_AUTO_TEST_CASE(ElectronTransport_keepSide_test)
     BOOST_CHECK(zSign * pos.Z() > 0.f);
     BOOST_CHECK_SMALL(electronTransport.getDriftTime(pos.Z()) + extraDriftTime - (detParam.TPClength + distance) / gasParam.DriftV, 1E-3f);
 
+    // exactly at the central electrode: the side is kept, no additional drift
+    GlobalPosition3D posCE(100.f, 10.f, 0.f);
+    BOOST_CHECK_SMALL(electronTransport.keepSide(posCE, side), 1E-6f);
+    BOOST_CHECK(zSign * posCE.Z() > 0.f);
+
     // the diffusion does not change the side either
     for (int i = 0; i < 1000; ++i) {
       float driftTime = 0.f;

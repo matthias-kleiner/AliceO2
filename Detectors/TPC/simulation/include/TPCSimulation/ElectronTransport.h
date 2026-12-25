@@ -114,7 +114,7 @@ inline float ElectronTransport::keepSide(GlobalPosition3D& posEle, const Side si
 {
   constexpr float zMin = 1.e-4f; // distance to the central electrode [cm], z must not be 0: its sign defines the side
   const float zSign = (side == Side::A) ? 1.f : -1.f;
-  if (zSign * posEle.Z() >= 0.f) {
+  if (zSign * posEle.Z() > 0.f) {
     return 0.f;
   }
   const float extraDriftTime = getDriftTime(posEle.Z(), -1.f) - getDriftTime(0.f);

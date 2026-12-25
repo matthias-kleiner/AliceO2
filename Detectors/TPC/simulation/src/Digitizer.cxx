@@ -133,7 +133,7 @@ void Digitizer::init()
   mDigitContainer.updateCalibrations();
   sampaProcessing.updateParameters(mVDrift);
   if (mSector >= 0) {
-    sampaProcessing.checkPedestals(mSector);
+    sampaProcessing.checkPedestals(mSector, mDigitContainer.getDeadMap());
   }
 }
 

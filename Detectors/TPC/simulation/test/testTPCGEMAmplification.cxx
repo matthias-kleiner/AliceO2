@@ -26,6 +26,8 @@
 #include <fmt/format.h>
 
 #include <memory>
+#include <string>
+#include "TFile.h"
 #include "TRandom3.h"
 #include "TH1D.h"
 #include "TF1.h"
@@ -197,12 +199,22 @@ BOOST_AUTO_TEST_CASE(GEMamplification_cache_test)
   };
 
   const float gain = ParameterGEM::Instance().TotalGainStack;
-  const double reference = meanGain();  // makes the cache file, if it does not exist
+  // the ID of a file changes each time it is made
+  auto cacheID = []() {
+    std::unique_ptr<TFile> file(TFile::Open("tpc_polya.root"));
+    BOOST_REQUIRE(file && !file->IsZombie());
+    return std::string(file->GetUUID().AsString());
+  };
+
+  const double reference = meanGain(); // makes the cache file, if it does not exist
+  const auto referenceID = cacheID();
   BOOST_CHECK(meanGain() == reference); // from the cache file
+  BOOST_CHECK(cacheID() == referenceID);
   BOOST_CHECK_CLOSE(reference, gain, 2.);
 
   o2::conf::ConfigurableParam::updateFromString(fmt::format("TPCGEMParam.TotalGainStack={}", gain / 2));
   BOOST_CHECK_CLOSE(meanGain(), gain / 2, 2.);
+  BOOST_CHECK(cacheID() != referenceID); // made again
 
   o2::conf::ConfigurableParam::updateFromString(fmt::format("TPCGEMParam.TotalGainStack={}", gain));
   BOOST_CHECK(meanGain() == reference);

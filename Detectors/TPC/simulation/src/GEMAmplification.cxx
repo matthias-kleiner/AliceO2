@@ -122,16 +122,22 @@ GEMAmplification::GEMAmplification(TRandom* rng)
     const std::string tmpFileName = fmt::format("tpc_polya_{}.root", getpid());
     std::unique_ptr<TFile> outfile(TFile::Open(tmpFileName.data(), "RECREATE"));
     if (outfile && !outfile->IsZombie()) {
+      bool written = true;
       for (const auto& dist : distributions) {
-        outfile->WriteTObject(dist.function, dist.name.data());
+        written = (outfile->WriteTObject(dist.function, dist.name.data()) > 0) && written;
       }
       const TNamed definitionObject(definitionName, definition.data());
-      outfile->WriteTObject(&definitionObject, definitionName);
+      written = (outfile->WriteTObject(&definitionObject, definitionName) > 0) && written;
       outfile->Close();
+      written = written && !outfile->TestBit(TFile::kWriteError);
       std::error_code error;
-      std::filesystem::rename(tmpFileName, polyaFileName, error);
-      if (error) {
-        LOG(warning) << "TPC: could not write the GEM setup cache " << polyaFileName << ": " << error.message();
+      if (written) {
+        std::filesystem::rename(tmpFileName, polyaFileName, error);
+      }
+      if (!written || error) {
+        // e.g. disk full: keep the existing file, the distributions in memory are fine
+        LOG(warning) << "TPC: could not write the GEM setup cache " << polyaFileName << (error ? ": " + error.message() : "");
+        std::filesystem::remove(tmpFileName, error);
       }
     } else {
       LOG(warning) << "TPC: could not create the GEM setup cache " << tmpFileName;

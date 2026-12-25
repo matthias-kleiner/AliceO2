@@ -89,14 +89,14 @@ class CalDetMergerPublisherSpec : public o2::framework::Task
         LOGP(warning, "lane {} received multiple times for cycle {}, ignoring it", lane, calibInfo.publishCycle);
         continue;
       }
-      cycle.receivedLanes.set(lane);
-      cycle.calibInfos[lane] = calibInfo;
 
       // const auto& path = wrp->getPath();
-      TMemFile f("file", (char*)&pld[0], pld.size(), "READ");
+      bool isRead = false;
+      TMemFile f("file", (char*)pld.data(), pld.size(), "READ");
       if (!f.IsZombie()) {
         const std::unique_ptr<CalDetMap> calDetMap(f.Get<CalDetMap>("data"));
         if (calDetMap) {
+          isRead = true;
           if (cycle.calDetsMap.empty()) {
             cycle.calDetMapType = CDBType(type);
             cycle.calDetsMap = std::move(*calDetMap);
@@ -112,6 +112,7 @@ class CalDetMergerPublisherSpec : public o2::framework::Task
 
         const std::unique_ptr<dataType> calDet(f.Get<dataType>("data"));
         if (calDet) {
+          isRead = true;
           if (cycle.calDets.find(type) == cycle.calDets.end()) {
             cycle.calDets[type] = *calDet;
           } else {
@@ -120,6 +121,14 @@ class CalDetMergerPublisherSpec : public o2::framework::Task
         }
       }
       f.Close();
+
+      if (!isRead) {
+        // the cycle stays incomplete and is not sent: an object without the sectors of this lane would replace a good one
+        LOGP(error, "could not read the calibration data of lane {} for cycle {}, ignoring it", lane, calibInfo.publishCycle);
+        continue;
+      }
+      cycle.receivedLanes.set(lane);
+      cycle.calibInfos[lane] = calibInfo;
     }
 
     if (mPublishAfterComplete) {

@@ -60,17 +60,19 @@ class SAMPAProcessing
 
   /// Median distance between the pedestals added to the signal and the ones subtracted in the CRU, for the pads of one GEM stack.
   /// It is the shift of the signals in the digits: below 1 ADC for good objects, about the pedestal itself if the object is empty.
-  /// Pads which are masked in the CRU are not used
+  /// Pads which are masked in the CRU or in the dead channel map are not used, they give no digits
   /// \param pedestals Pedestals added to the signal
   /// \param pedestalsCRU Pedestals subtracted in the CRU
   /// \param sector Sector number
   /// \param stack GEM stack in the sector
+  /// \param deadMap Dead channel map which is applied to the digits, nullptr if it is not used
   /// \return Median distance in ADC, 0 if all pads are masked
-  static float getPedestalShift(const CalPad& pedestals, const CalPad& pedestalsCRU, const int sector, const GEMstack stack);
+  static float getPedestalShift(const CalPad& pedestals, const CalPad& pedestalsCRU, const int sector, const GEMstack stack, const CalDet<bool>* deadMap = nullptr);
 
   /// Stop if the pedestals of a sector do not fit to the ones subtracted in the CRU, e.g. because the object in the CCDB is empty or lacks sectors
   /// \param sector Sector number
-  void checkPedestals(const int sector) const;
+  /// \param deadMap Dead channel map which is applied to the digits, nullptr if it is not used
+  void checkPedestals(const int sector, const CalDet<bool>* deadMap) const;
 
   /// Conversion from a given number of electrons into ADC value without taking into account saturation (vectorized)
   /// \param nElectrons Number of electrons in time bin

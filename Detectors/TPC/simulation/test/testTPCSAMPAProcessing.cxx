@@ -96,6 +96,37 @@ BOOST_AUTO_TEST_CASE(SAMPA_pedestalShift_test)
   }
 }
 
+/// \brief Pads which give no digits must not be used in the comparison of the pedestals, pads which give digits always
+BOOST_AUTO_TEST_CASE(SAMPA_pedestalShift_masked_test)
+{
+  for (const bool useDeadMap : {false, true}) {
+    // 60% of the pads are masked, either with a pedestal of 1023 in the CRU or in the dead channel map
+    for (const bool maskedAreGood : {false, true}) {
+      CalPad pedestals("Pedestals");
+      CalPad pedestalsCRU("Pedestals");
+      CalDet<bool> deadMap("DeadMap");
+      for (size_t iROC = 0; iROC < pedestals.getData().size(); ++iROC) {
+        for (size_t iPad = 0; iPad < pedestals.getCalArray(iROC).getData().size(); ++iPad) {
+          const bool masked = iPad % 10 < 6;
+          pedestals.getCalArray(iROC).getData()[iPad] = (masked == maskedAreGood) ? 77.25f : 0.f;
+          pedestalsCRU.getCalArray(iROC).getData()[iPad] = (masked && !useDeadMap) ? 1023.f : 77.f;
+          deadMap.getCalArray(iROC).getData()[iPad] = masked && useDeadMap;
+        }
+      }
+      for (int stack = 0; stack < GEMSTACKSPERSECTOR; ++stack) {
+        const float shift = SAMPAProcessing::getPedestalShift(pedestals, pedestalsCRU, 7, static_cast<GEMstack>(stack), useDeadMap ? &deadMap : nullptr);
+        BOOST_CHECK_CLOSE(shift, maskedAreGood ? 77.f : 0.25f, 1E-3);
+      }
+
+      // stack without any active pad
+      for (auto& roc : deadMap.getData()) {
+        std::fill(roc.getData().begin(), roc.getData().end(), true);
+      }
+      BOOST_CHECK_EQUAL(SAMPAProcessing::getPedestalShift(pedestals, pedestalsCRU, 7, IROCgem, &deadMap), 0.f);
+    }
+  }
+}
+
 // On non-x86_64 architectures, the vectorization code doesn't work and triggers
 // an assertion error in Vc at runtime.
 #ifdef __x86_64__
