@@ -194,6 +194,14 @@ o2_add_test(ScalerWeights
             ENVIRONMENT O2_ROOT=${CMAKE_BINARY_DIR}/stage
             CONFIGURATIONS RelWithDebInfo Release MinSizeRel)
 
+o2_add_test(CorrectionZScales
+            LABELS tpc
+            PUBLIC_LINK_LIBRARIES O2::TPCCalibration
+            COMPONENT_NAME tpc
+            SOURCES test/testO2TPCCorrectionZScales.cxx
+            ENVIRONMENT O2_ROOT=${CMAKE_BINARY_DIR}/stage
+            CONFIGURATIONS RelWithDebInfo Release MinSizeRel)
+
 if (OpenMP_CXX_FOUND)
     target_compile_definitions(${targetName} PRIVATE WITH_OPENMP)
     target_link_libraries(${targetName} PRIVATE OpenMP::OpenMP_CXX)

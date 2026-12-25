@@ -189,7 +189,7 @@ class TPCScalerSpec : public Task
   {
     const auto lumiMode = mTPCCorrMapsLoader.getLumiScaleMode();
     o2::gpu::TPCFastTransform finalMap;
-    std::vector<std::pair<const o2::gpu::TPCFastSpaceChargeCorrection*, TPCFastSpaceChargeCorrectionHelper::SectorScales>> additionalCorrections;
+    std::vector<TPCFastSpaceChargeCorrectionHelper::AdditionalCorrection> additionalCorrections;
 
     auto uniformScale = [](double s) {
       o2::tpc::TPCFastSpaceChargeCorrectionHelper::SectorScales ss;
