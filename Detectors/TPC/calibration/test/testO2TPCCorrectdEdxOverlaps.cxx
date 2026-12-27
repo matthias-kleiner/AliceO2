@@ -1,0 +1,185 @@
+// Copyright 2019-2026 CERN and copyright holders of ALICE O2.
+// See https://alice-o2.web.cern.ch/copyright for details of the copyright holders.
+// All rights not expressly granted are reserved.
+//
+// This software is distributed under the terms of the GNU General Public
+// License v3 (GPL Version 3), copied verbatim in the file "COPYING".
+//
+// In applying this license CERN does not waive the privileges and immunities
+// granted to it by virtue of its status as an Intergovernmental Organization
+// or submit itself to any jurisdiction.
+
+/// \file testO2TPCCorrectdEdxOverlaps.cxx
+/// \brief Straight tracks in one sector: a track alone, with a cluster without track next to it, with a swallowed track, and a particle reconstructed as two tracks
+
+#define BOOST_TEST_MODULE Test TPC CorrectdEdxOverlaps
+#define BOOST_TEST_MAIN
+#define BOOST_TEST_DYN_LINK
+#include <boost/test/unit_test.hpp>
+
+#include <algorithm>
+#include <array>
+#include <vector>
+#include "DataFormatsTPC/ClusterNative.h"
+#include "DataFormatsTPC/TrackTPC.h"
+#include "GPUTPCGeometry.h"
+#include "TPCCalibration/CorrectdEdxOverlaps.h"
+
+namespace o2::tpc
+{
+
+/// clusters and tracks of a timeframe
+struct Event {
+  static constexpr int Sector = 3;
+  static constexpr int NRows = 60;
+
+  struct Point {
+    int track; // -1: no track
+    int row;
+    float pad;
+    float time;
+  };
+
+  static float getPad(const int row, const float y) { return y / o2::gpu::GPUTPCGeometry::PadWidth(row) + 0.5f * (o2::gpu::GPUTPCGeometry::NPads(row) - 1); }
+
+  /// \param y position in all rows [cm]
+  /// \param isFound function(row), false for the rows without cluster
+  template <typename Function>
+  void addTrack(const float y, const float time, Function&& isFound)
+  {
+    for (int row = NRows - 1; row >= 0; --row) {
+      if (isFound(row)) {
+        points.push_back({nTracks, row, getPad(row, y), time});
+      }
+    }
+    ++nTracks;
+  }
+
+  void build()
+  {
+    std::vector<int> order(points.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+      order[i] = i;
+    }
+    std::stable_sort(order.begin(), order.end(), [this](const int a, const int b) { return points[a].row < points[b].row; });
+    clusters.resize(points.size());
+    std::vector<uint32_t> indexInRow(points.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+      const auto& point = points[order[i]];
+      auto& cluster = clusters[i];
+      cluster.setPad(point.pad);
+      cluster.setTimeFlags(point.time, 0);
+      cluster.setSigmaPad(0.5f);
+      cluster.setSigmaTime(0.7f);
+      cluster.qTotPacked = 200;
+      cluster.qMax = 60;
+      indexInRow[order[i]] = access.nClusters[Sector][point.row]++;
+    }
+    access.clustersLinear = clusters.data();
+    access.setOffsetPtrs();
+    for (int track = 0; track < nTracks; ++track) {
+      std::vector<uint32_t> indices;
+      std::vector<uint8_t> rows;
+      for (size_t i = 0; i < points.size(); ++i) {
+        if (points[i].track == track) {
+          indices.push_back(indexInRow[i]);
+          rows.push_back(points[i].row);
+        }
+      }
+      const size_t n = indices.size();
+      const size_t first = references.size();
+      references.insert(references.end(), indices.begin(), indices.end());
+      references.resize(first + n + (2 * n + sizeof(TPCClRefElem) - 1) / sizeof(TPCClRefElem));
+      auto* bytes = reinterpret_cast<uint8_t*>(&references[first + n]);
+      std::fill(bytes, bytes + n, Sector);
+      std::copy(rows.begin(), rows.end(), bytes + n);
+      auto& tr = tracks.emplace_back();
+      tr.setClusterRef(first, n);
+      dEdxInfo info{};
+      info.dEdxTotTPC = 50.f;
+      tr.setdEdx(info);
+    }
+    overlaps.setNThreads(2);
+    overlaps.process(access, tracks, references);
+  }
+
+  int nTracks = 0;
+  std::vector<Point> points;
+  std::vector<ClusterNative> clusters;
+  ClusterNativeAccess access{};
+  std::vector<TrackTPC> tracks;
+  std::vector<TPCClRefElem> references;
+  CorrectdEdxOverlaps overlaps;
+};
+
+const auto always = [](int) { return true; };
+
+BOOST_AUTO_TEST_CASE(TrackAlone)
+{
+  Event event;
+  event.addTrack(1.f, 1000.f, always);
+  event.addTrack(9.f, 1000.f, always); // too far away
+  event.build();
+  for (int track = 0; track < 2; ++track) {
+    BOOST_REQUIRE_EQUAL(event.overlaps.getOverlaps(track).size(), Event::NRows);
+    for (const auto& overlap : event.overlaps.getOverlaps(track)) {
+      BOOST_CHECK_EQUAL(overlap.tracks, 0.f);
+      BOOST_CHECK_EQUAL(overlap.free, 0.f);
+      BOOST_CHECK_CLOSE(overlap.weight, 1.f, 0.1); // rounding of the pad
+      BOOST_CHECK_EQUAL(overlap.getExtraCharge(100.f, 100.f, dEdxOverlapParam::Instance()), 0.f);
+    }
+  }
+}
+
+BOOST_AUTO_TEST_CASE(ClusterWithoutTrack)
+{
+  constexpr int Row = 30;
+  Event event;
+  event.addTrack(1.f, 1000.f, always);
+  event.points.push_back({-1, Row, Event::getPad(Row, 1.f) + 2.f, 1000.f});
+  event.build();
+  const auto overlaps = event.overlaps.getOverlaps(0);
+  for (int i = 0; i < Event::NRows; ++i) {
+    const int row = Event::NRows - 1 - i;
+    BOOST_CHECK_EQUAL(overlaps[i].tracks, 0.f);
+    BOOST_CHECK(row == Row ? overlaps[i].free > 0.f && overlaps[i].free < 1.f : overlaps[i].free == 0.f);
+  }
+}
+
+BOOST_AUTO_TEST_CASE(SwallowedTrack)
+{
+  auto isFound = [](int row) { return row < 30 || row > 32; };
+  Event event;
+  event.addTrack(1.f, 1000.f, always);
+  event.addTrack(1.2f, 1001.f, isFound); // half a pad away
+  event.build();
+  BOOST_CHECK_EQUAL(event.overlaps.getNSameParticle(), 0);
+  const auto overlaps = event.overlaps.getOverlaps(0);
+  const auto& param = dEdxOverlapParam::Instance();
+  for (int i = 0; i < Event::NRows; ++i) {
+    const int row = Event::NRows - 1 - i;
+    if (!isFound(row)) { // nearly the complete charge of the other track, which has the same dE/dx
+      BOOST_CHECK_GT(overlaps[i].tracks, 0.85f * param.scaleSwallowed);
+      BOOST_CHECK_LE(overlaps[i].tracks, param.scaleSwallowed);
+    } else { // the other track has an own cluster, only a part of its charge is counted here
+      BOOST_CHECK_GT(overlaps[i].tracks, 0.f);
+      BOOST_CHECK_LT(overlaps[i].tracks, 0.6f);
+    }
+  }
+}
+
+BOOST_AUTO_TEST_CASE(ParticleAsTwoTracks)
+{
+  Event event;
+  event.addTrack(1.f, 1000.f, [](int row) { return row % 2 == 0; });
+  event.addTrack(1.f, 1000.f, [](int row) { return row % 2 == 1; });
+  event.build();
+  BOOST_CHECK_EQUAL(event.overlaps.getNSameParticle(), 2);
+  for (int track = 0; track < 2; ++track) {
+    for (const auto& overlap : event.overlaps.getOverlaps(track)) {
+      BOOST_CHECK_EQUAL(overlap.tracks, 0.f);
+    }
+  }
+}
+
+} // namespace o2::tpc
