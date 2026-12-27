@@ -96,7 +96,7 @@ enum class ClusterFlags : unsigned short {
   ExcludeSplitCl = 1 << 3,          ///< flag to exclude split pad or time clusters in dEdx calculation
   ExcludeEdgeCl = 1 << 4,           ///< flag to exclude sector edge clusters in dEdx calculation
   ExcludeSubthresholdCl = 1 << 5,   ///< flag to exclude subthreshold clusters in dEdx calculation
-  ExcludeSectorBoundaries = 1 << 6, ///< flag to exclude sector boundary clusters in subthreshold cluster treatment
+  ExcludeSectorBoundaries = 1 << 6, ///< no effect: gaps across a sector boundary are never filled in the subthreshold cluster treatment
   ExcludeSharedCl = 1 << 7,         ///< flag to exclude clusters shared between tracks in dEdx calculation
   ExcludeSamePadRowCl = 1 << 8,     ///< flag to exclude clusters in the same pad row in dEdx calculation
 };
@@ -187,8 +187,8 @@ class CalculatedEdx
     mExcludedStacks = excludedStacks;
   }
 
-  /// \param n subthreshold clusters are not filled within min(nRows/2, n) rows of the track's outer end, mirroring the online tracker's allowChangeClusters gate,
-  //           set to 0 to fill every 1-row gap regardless of its position on the track
+  /// \param n subthreshold clusters are not filled within min(nRows/2, n) rows of the track's outer end, 0 (default, as in the reconstruction) to fill regardless of the position on the track,
+  ///          30 for the outer end as in older reconstructions
   void setSubThreshEdgeRows(int n) { mSubThreshEdgeRows = n; }
 
   /// \param d max |pad_i - pad_j| within a same (sector,row) cluster group for it to be eligible for merging; a larger spread means the group is looper legs, always kept separate
@@ -547,7 +547,7 @@ class CalculatedEdx
   unsigned int mNHbfPerTf{32};                                              ///< number of HBFs per TF given to setRefit()
 
   int mMaxMissingCl{1};                                                                         ///< maximum number of missing clusters for subthreshold check
-  int mSubThreshEdgeRows{30};                                                                   ///< no subthreshold fill within min(nRows/2, this) rows of the track's outer end 0 disables
+  int mSubThreshEdgeRows{0};                                                                    ///< no subthreshold fill within min(nRows/2, this) rows of the track's outer end 0 disables
   float mSameRowMaxPadDiff{3.f};                                                                ///< max pad spread within a same (sector,row) group for it to be eligible for dEdxSettings::sameRowClusterMethod to merge it as one split hit (else = looper legs, always kept separate)
   float mSameRowMaxTimeDiff{4.f};                                                               ///< max time-bin spread within a same (sector,row) group for it to be eligible for merging
   float mFieldNominalGPUBz{5};                                                                  ///< magnetic field in kG, used for track propagation

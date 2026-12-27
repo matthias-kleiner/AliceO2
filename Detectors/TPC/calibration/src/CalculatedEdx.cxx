@@ -720,7 +720,7 @@ void CalculatedEdx::calculatedEdxFromRowData(const std::vector<RowClusterData>& 
     occupancyVector.reserve(rowData.size());
   }
 
-  // a gap is not filled as a subthreshold cluster when the row that closes it sits within the outermost min(nRows/2, mSubThreshEdgeRows) rows
+  // optionally, a gap is not filled as a subthreshold cluster when the row that closes it sits within the outermost min(nRows/2, mSubThreshEdgeRows) rows
   const int edgeRowCut = std::min<int>(static_cast<int>(rowData.size()) / 2, mSubThreshEdgeRows);
 
   for (size_t iRowData = 0; iRowData < rowData.size(); ++iRowData) {
@@ -745,15 +745,8 @@ void CalculatedEdx::calculatedEdxFromRowData(const std::vector<RowClusterData>& 
     // ExcludeSamePadRowCl: true whenever the row-group HAD >1 raw fragment, regardless of whether this settings entry actually merged them
     const bool isCombined = row.fragments.size() > 1;
 
-    // find missing clusters
-    const int missingClusters = row.missingClusters;
-    const bool excludeSectorBoundary = ((settings.clusterMask & ClusterFlags::ExcludeSectorBoundaries) == ClusterFlags::ExcludeSectorBoundaries) && !row.sameSectorAsPrevRow;
-    if ((missingClusters > 0) && (missingClusters <= mMaxMissingCl) && !row.missingClusterGapDeadOrEdge && (static_cast<int>(iRowData) >= edgeRowCut) && !excludeSectorBoundary) {
-      for (int roc = 0; roc < 4; roc++) {
-        nClsSubThreshROC[roc] += row.missingClustersStack[roc];
-        nClsROC[roc] += row.missingClustersStack[roc];
-      }
-    }
+    // missing clusters before this row: filled as in the reconstruction (GPUTPCGMTrackParam) only within a sector, and only if a cluster of this row is accepted
+    bool fillGap = (row.missingClusters > 0) && (row.missingClusters <= mMaxMissingCl) && !row.missingClusterGapDeadOrEdge && (static_cast<int>(iRowData) >= edgeRowCut) && row.sameSectorAsPrevRow;
 
     for (const auto& sample : samples) {
       if (mDebug) {
@@ -913,6 +906,14 @@ void CalculatedEdx::calculatedEdxFromRowData(const std::vector<RowClusterData>& 
 
       if (excludeCl != 0) {
         continue;
+      }
+
+      if (fillGap) {
+        for (int roc = 0; roc < 4; roc++) {
+          nClsSubThreshROC[roc] += row.missingClustersStack[roc];
+          nClsROC[roc] += row.missingClustersStack[roc];
+        }
+        fillGap = false; // once per row
       }
 
       // set the region's min charge, only from clusters actually included in the dEdx calculation,
