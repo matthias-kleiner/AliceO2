@@ -28,6 +28,7 @@
 #include "CorrectionMapsHelper.h"
 #include "CommonUtils/TreeStreamRedirector.h"
 #include "TPCCalibration/CorrectdEdxDistortions.h"
+#include "TPCCalibration/CorrectdEdxOverlaps.h"
 #include "TPCFastTransformPOD.h"
 #include "GPUCommonRtypes.h"
 #include "SimulationDataFormat/MCCompLabel.h"
@@ -35,6 +36,7 @@
 #include <vector>
 #include <map>
 #include <set>
+#include <span>
 #include <unordered_map>
 #include <string>
 #include <utility>
@@ -82,6 +84,8 @@ enum class CorrectionFlags : unsigned short {
   GainResidual = 1 << 3,   ///< flag for residuals gain map from calibration container
   dEdxResidual = 1 << 4,   ///< flag for residual dEdx correction
   dEdxSC = 1 << 5,         ///< flag for space-charge dEdx correction
+  PadWeights = 1 << 6,     ///< flag for weighting the clusters in the truncated mean with the charge resolution of their pad, needs setLoadPadWeights()
+  Overlaps = 1 << 7,       ///< flag for correcting qTot for the charge from other tracks, needs the overlaps of the clusters of the track (CorrectdEdxOverlaps); qMax is not corrected
 };
 
 enum class ClusterFlags : unsigned short {
@@ -174,6 +178,14 @@ class CalculatedEdx
 
   /// \param maxMissingCl maximum number of missing clusters for subthreshold check
   void setMaxMissingCl(int maxMissingCl) { mMaxMissingCl = maxMissingCl; }
+
+  /// load the weights of the pads for CorrectionFlags::PadWeights together with the residual gain map (SigmaMap of TPC/Calib/PadGainResidual), to be called before the calibration objects are loaded
+  /// \param excludedStacks GEM stacks which get no weight
+  void setLoadPadWeights(const bool load, const std::vector<StackID>& excludedStacks = {})
+  {
+    mLoadPadWeights = load;
+    mExcludedStacks = excludedStacks;
+  }
 
   /// \param n subthreshold clusters are not filled within min(nRows/2, n) rows of the track's outer end, mirroring the online tracker's allowChangeClusters gate,
   //           set to 0 to fill every 1-row gap regardless of its position on the track
@@ -272,7 +284,8 @@ class CalculatedEdx
   /// \param averageOcc output average cluster occupancy of the track, per TPC region; a single value, since occupancy does not depend on the dEdx settings and is therefore the same for every entry in settingsList
   /// \param settingsList list of dEdx settings to evaluate for this track
   /// \param mcLabel if non-null and mDebug is set, written to the "dEdxDebugTrack" row of every settingsList entry so debug rows can be matched back to the true MC track
-  void calculatedEdxMultipleSettings(TrackTPC& track, std::vector<dEdxInfo>& outputs, AverageOccupancy& averageOcc, const std::vector<dEdxSettings>& settingsList, const MCCompLabel* mcLabel = nullptr);
+  /// \param overlaps overlaps with other tracks, one entry per cluster reference of the track (CorrectdEdxOverlaps::getOverlaps()), used by the settings with CorrectionFlags::Overlaps
+  void calculatedEdxMultipleSettings(TrackTPC& track, std::vector<dEdxInfo>& outputs, AverageOccupancy& averageOcc, const std::vector<dEdxSettings>& settingsList, const MCCompLabel* mcLabel = nullptr, std::span<const ClusterOverlap> overlaps = {});
 
   /// same as calculatedEdx() above, but takes the track's clusters and per-cluster info directly instead of extracting them from the track via mTPCTrackClIdxVecInput/mClusterIndex
   /// with setRefit(), the track is refit on the passed clusters, which must be in the track's cluster order
@@ -284,7 +297,7 @@ class CalculatedEdx
   /// with setRefit(), the track is refit on the passed clusters, which must be in the track's cluster order
   /// \param clusters clusters of the track, one entry per entry in clusterInfos
   /// \param clusterInfos per-cluster (sectorIndex, rowIndex, isShared), one entry per entry in clusters
-  void calculatedEdxMultipleSettings(TrackTPC& track, const std::vector<o2::tpc::ClusterNative>& clusters, const ClInfoVec& clusterInfos, std::vector<dEdxInfo>& outputs, AverageOccupancy& averageOcc, const std::vector<dEdxSettings>& settingsList, const MCCompLabel* mcLabel = nullptr);
+  void calculatedEdxMultipleSettings(TrackTPC& track, const std::vector<o2::tpc::ClusterNative>& clusters, const ClInfoVec& clusterInfos, std::vector<dEdxInfo>& outputs, AverageOccupancy& averageOcc, const std::vector<dEdxSettings>& settingsList, const MCCompLabel* mcLabel = nullptr, std::span<const ClusterOverlap> overlaps = {});
 
   /// get the truncated mean for the input charge vector and the truncation range low*nCl<nCl<high*nCl
   /// \param charge input vector
@@ -399,6 +412,22 @@ class CalculatedEdx
     float gainResidual;
     unsigned int occupancy;
     bool isShared;
+    float padWeight;          ///< weight of the pad in the truncated mean, only used with CorrectionFlags::PadWeights
+    ClusterOverlap overlap{}; ///< overlap with other tracks, only used with CorrectionFlags::Overlaps
+  };
+
+  /// \brief accepted cluster for the weighted truncated mean
+  struct WeightedSample {
+    float chargeTot;
+    float chargeMax;
+    float padWeight;
+    ClusterOverlap overlap;
+  };
+
+  /// \brief entry of the weighted truncated mean
+  struct WeightedCharge {
+    float charge;
+    float weight;
   };
 
   /// dEdxSettings::sameRowClusterMethod == 2: the fragment with the largest qTot in a mergeable group
@@ -429,7 +458,8 @@ class CalculatedEdx
   /// \param track input track, mutated in place by refit/propagation
   /// \param rowData output per-row data
   /// \param averageOcc output average cluster occupancy of the track, per TPC region
-  void gatherRowClusterData(o2::tpc::TrackTPC& track, std::vector<RowClusterData>& rowData, AverageOccupancy& averageOcc);
+  /// \param overlaps one entry per cluster reference, or empty
+  void gatherRowClusterData(o2::tpc::TrackTPC& track, std::vector<RowClusterData>& rowData, AverageOccupancy& averageOcc, std::span<const ClusterOverlap> overlaps = {});
 
   /// same as gatherRowClusterData() above, but sources clusters from externally supplied clusters/clusterInfos instead of the track's own cluster references
   /// \param track input track, mutated in place by refit/propagation
@@ -437,7 +467,7 @@ class CalculatedEdx
   /// \param clusterInfos per-cluster (sectorIndex, rowIndex, isShared), one entry per entry in clusters
   /// \param rowData output per-row data
   /// \param averageOcc output average cluster occupancy of the track, per TPC region
-  void gatherRowClusterData(o2::tpc::TrackTPC& track, const std::vector<o2::tpc::ClusterNative>& clusters, const ClInfoVec& clusterInfos, std::vector<RowClusterData>& rowData, AverageOccupancy& averageOcc);
+  void gatherRowClusterData(o2::tpc::TrackTPC& track, const std::vector<o2::tpc::ClusterNative>& clusters, const ClInfoVec& clusterInfos, std::vector<RowClusterData>& rowData, AverageOccupancy& averageOcc, std::span<const ClusterOverlap> overlaps = {});
 
   /// per-row processing shared by both gatherRowClusterData() overloads, once the row's raw cluster fragments/sector/row are known regardless of where they came from:
   /// refits/propagates the track to this row exactly once (shared by every fragment, since it only depends on the row's X), looks up each fragment's threshold/gain/occupancy/dead-channel status, checks the missing-cluster gap, and appends the resulting group entry to rowData
@@ -478,8 +508,26 @@ class CalculatedEdx
   /// \param trackOrig pristine track (before refit/propagation mutated it), used for the debug "dEdxDebugTrack" row; ignored if mDebug is false
   /// \param averageOcc average cluster occupancy of the track as computed by gatherRowClusterData(), only used for the debug "dEdxDebugTrack" row; ignored if mDebug is false
   /// \param output output dEdxInfo
+  /// \param hasOverlaps true if the overlaps of the clusters were given for this track
   /// \param mcLabel if non-null and mDebug is set, written to the "dEdxDebugTrack" row as the "mcLabel" branch
-  void calculatedEdxFromRowData(const std::vector<RowClusterData>& rowData, const dEdxSettings& settings, size_t settingsIndex, float trackTime0, const o2::tpc::TrackTPC& trackOrig, const AverageOccupancy& averageOcc, dEdxInfo& output, const MCCompLabel* mcLabel = nullptr);
+  void calculatedEdxFromRowData(const std::vector<RowClusterData>& rowData, const dEdxSettings& settings, size_t settingsIndex, float trackTime0, const o2::tpc::TrackTPC& trackOrig, const AverageOccupancy& averageOcc, dEdxInfo& output, const MCCompLabel* mcLabel = nullptr, bool hasOverlaps = false);
+
+  /// weighted truncated means per GEM stack and of all clusters: of qTot with the weights of the pads and corrected for the overlaps with other tracks, as set in the settings, of qMax with the weights of the pads only
+  /// \param samples accepted clusters per GEM stack
+  /// \param nSubThreshold number of rows below threshold per GEM stack
+  void calculateWeightedMeans(const std::array<std::vector<WeightedSample>, 4>& samples, const int nSubThreshold[4], const dEdxSettings& settings, bool usePadWeights, bool useOverlaps, dEdxInfo& output) const;
+
+  /// truncated mean, the truncation cuts at the given fractions of the sum of the weights and an entry at the edge counts with the part of its weight which is inside (as GPUdEdx)
+  static float getWeightedTruncMean(std::vector<WeightedCharge>& charges, float low, float high);
+
+  /// copy the overlaps of the clusters of a row to its fragments
+  static void setOverlaps(RowClusterData& row, std::span<const ClusterOverlap> overlaps);
+
+  /// \return true if there is one entry per cluster; prints an error if a setting needs the overlaps and they are missing
+  static bool checkOverlaps(const std::vector<dEdxSettings>& settingsList, size_t nOverlaps, size_t nClusters);
+
+  /// set the weights of the pads from the maps of TPC/Calib/PadGainResidual, if they were asked for with setLoadPadWeights()
+  void setPadWeights(const std::unordered_map<std::string, o2::tpc::CalDet<float>>& residualMaps);
 
   std::vector<TrackTPC>* mTracks{nullptr};                    ///< vector containing the tpc tracks which will be processed
   std::vector<TPCClRefElem>* mTPCTrackClIdxVecInput{nullptr}; ///< input vector with TPC tracks cluster indicies
@@ -507,6 +555,8 @@ class CalculatedEdx
   bool mPropagateParams{false};                                                                 ///< propagating the parameters instead of full propagation (faster than track propagation)
   bool mPropagateToClusterX{true};                                                              ///< propagate to the corrected cluster x instead of the nominal pad-row x
   bool mDebug{false};                                                                           ///< use the debug streamer
+  bool mLoadPadWeights{false};                                                                  ///< load the weights of the pads together with the residual gain map
+  std::vector<StackID> mExcludedStacks;                                                         ///< GEM stacks without weight
   CalibdEdxContainer mCalibCont;                                                                ///< calibration container
   std::unordered_map<std::string, std::unique_ptr<o2::utils::TreeStreamRedirector>> mStreamers; ///< debug streamers, keyed by output file name so each debugRootFile gets its own tree
   long mDebugTrackIndex{-1};                                                                    ///< running index of the track being processed, written to the debug trees so per-cluster rows can be grouped back into tracks
