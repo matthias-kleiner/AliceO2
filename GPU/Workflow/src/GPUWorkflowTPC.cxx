@@ -31,20 +31,46 @@
 #include "CalibdEdxContainer.h"
 #include "TPCZSLinkMapping.h"
 
+#include <charconv>
 #include <filesystem>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <cstring>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 using namespace o2::framework;
 using namespace o2::header;
 using namespace o2::gpu;
 using namespace o2::base;
 using namespace o2::dataformats;
+
+namespace
+{
+/// \return returns the GEM stacks of a comma-separated list of <sector>:<stack>
+std::vector<o2::tpc::StackID> parseStacks(const std::string& list)
+{
+  std::vector<o2::tpc::StackID> stacks;
+  std::istringstream stream(list);
+  for (std::string entry; std::getline(stream, entry, ',');) {
+    int32_t sector = -1;
+    int32_t stack = -1;
+    const char* end = entry.data() + entry.size();
+    const auto first = std::from_chars(entry.data(), end, sector);
+    const bool separated = first.ec == std::errc() && first.ptr != end && *first.ptr == ':';
+    const auto second = separated ? std::from_chars(first.ptr + 1, end, stack) : first;
+    if (!separated || second.ec != std::errc() || second.ptr != end || sector < 0 || sector >= o2::tpc::constants::MAXSECTOR || stack < 0 || stack >= o2::tpc::GEMSTACKSPERSECTOR) {
+      LOGP(fatal, "Invalid entry '{}' in GPU_global.dEdxPadWeightsExcludeStacks={}, expected <sector>:<stack> with sector 0-35 and stack 0-3", entry, list);
+    }
+    stacks.push_back({sector, static_cast<o2::tpc::GEMstack>(stack)});
+  }
+  return stacks;
+}
+} // namespace
 
 void GPURecoWorkflowSpec::initFunctionTPCCalib(InitContext& ic)
 {
@@ -82,6 +108,15 @@ void GPURecoWorkflowSpec::initFunctionTPCCalib(InitContext& ic)
   if (mConfParam->dEdxDisableResidualGain) {
     LOGP(info, "Disabling loading of residual gain calibration from CCDB");
     mCalibObjects.mdEdxCalibContainer->disableCorrectionCCDB(o2::tpc::CalibsdEdx::CalTimeGain);
+  }
+
+  if (mConfig->configReconstruction.tpc.dEdxUsePadWeights) {
+    const auto excluded = parseStacks(mConfParam->dEdxPadWeightsExcludeStacks);
+    LOGP(info, "Weighting the clusters in the dE/dx with the resolution of their pad, {} GEM stacks are excluded", excluded.size());
+    mCalibObjects.mdEdxCalibContainer->setCorrectionCCDB(o2::tpc::CalibsdEdx::CalPadWeights);
+    mCalibObjects.mdEdxCalibContainer->setPadWeights(nullptr, nullptr, excluded); // length of the pads until the map is loaded
+  } else if (!mConfParam->dEdxPadWeightsExcludeStacks.empty()) {
+    LOGP(warning, "GPU_global.dEdxPadWeightsExcludeStacks has no effect without GPU_rec_tpc.dEdxUsePadWeights=1");
   }
 
   if (mConfParam->dEdxUseFullGainMap) {
@@ -189,12 +224,19 @@ void GPURecoWorkflowSpec::finaliseCCDBTPC(ConcreteDataMatcher& matcher, void* ob
     }
 
   } else if (matcher == ConcreteDataMatcher(gDataOriginTPC, "PADGAINRESIDUAL", 0)) {
-    LOGP(info, "Updating residual gain map from CCDB");
     copyCalibsToBuffer();
     const auto* gainMapResidual = static_cast<std::unordered_map<std::string, o2::tpc::CalDet<float>>*>(obj);
-    const float minResidualGain = 0.7f;
-    const float maxResidualGain = 1.3f;
-    mdEdxCalibContainerBufferNew.get()->setGainMapResidual(gainMapResidual->at("GainMap"), minResidualGain, maxResidualGain);
+    if (dEdxCalibContainer->isCorrectionCCDB(o2::tpc::CalibsdEdx::CalResidualGainMap)) {
+      LOGP(info, "Updating residual gain map from CCDB");
+      const float minResidualGain = 0.7f;
+      const float maxResidualGain = 1.3f;
+      mdEdxCalibContainerBufferNew.get()->setGainMapResidual(gainMapResidual->at("GainMap"), minResidualGain, maxResidualGain);
+    }
+    if (dEdxCalibContainer->isCorrectionCCDB(o2::tpc::CalibsdEdx::CalPadWeights)) {
+      LOGP(info, "Updating weights of the pads for the dE/dx from CCDB");
+      const auto sigmaMap = gainMapResidual->find("SigmaMap");
+      mdEdxCalibContainerBufferNew.get()->setPadWeights(sigmaMap != gainMapResidual->end() ? &sigmaMap->second : nullptr, &gainMapResidual->at("GainMap"), parseStacks(mConfParam->dEdxPadWeightsExcludeStacks));
+    }
   } else if (matcher == ConcreteDataMatcher(gDataOriginTPC, "PADTHRESHOLD", 0)) {
     LOGP(info, "Updating threshold map from CCDB");
     copyCalibsToBuffer();
@@ -280,7 +322,7 @@ bool GPURecoWorkflowSpec::fetchCalibsCCDBTPC<GPUCalibObjectsConst>(ProcessingCon
         pc.inputs().get<o2::tpc::FEEConfig*>("tpcruninfo");
       }
 
-      if (dEdxCalibContainer->isCorrectionCCDB(o2::tpc::CalibsdEdx::CalResidualGainMap)) {
+      if (dEdxCalibContainer->isCorrectionCCDB(o2::tpc::CalibsdEdx::CalResidualGainMap) || dEdxCalibContainer->isCorrectionCCDB(o2::tpc::CalibsdEdx::CalPadWeights)) {
         pc.inputs().get<std::unordered_map<std::string, o2::tpc::CalDet<float>>*>("tpcgainresidual");
       }
 

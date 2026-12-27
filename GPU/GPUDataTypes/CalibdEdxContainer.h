@@ -29,6 +29,7 @@
 #ifndef GPUCA_GPUCODE_DEVICE
 #include <string_view>
 #include <cstddef>
+#include <vector>
 #endif
 
 namespace o2::tpc
@@ -42,6 +43,7 @@ enum class CalibsdEdx : uint16_t {
   CalGainMap = 1 << 3,         ///< flag for using the gain map to get the correct cluster charge
   CalResidualGainMap = 1 << 4, ///< flag for applying residual gain map
   CalTimeGain = 1 << 5,        ///< flag for residual dE/dx time dependent gain correction
+  CalPadWeights = 1 << 6,      ///< flag for using the width of the charge per pad as weight in the truncated mean
 };
 
 inline CalibsdEdx operator|(CalibsdEdx a, CalibsdEdx b) { return static_cast<CalibsdEdx>(static_cast<int32_t>(a) | static_cast<int32_t>(b)); }
@@ -124,6 +126,11 @@ class CalibdEdxContainer : public o2::gpu::FlatObject
   /// \param sector tpc sector
   /// \param row global pad row
   GPUd() float getResidualGain(const int32_t sector, const gpu::tpccf::Row row, const gpu::tpccf::Pad pad) const { return mGainMapResidual.getGainCorrection(sector, row, pad); }
+
+  /// \return returns the weight of a cluster in the truncated mean, 1 if no weights are set
+  /// \param sector tpc sector
+  /// \param row global pad row
+  GPUd() float getPadWeight(const int32_t sector, const gpu::tpccf::Row row, const gpu::tpccf::Pad pad) const { return mPadWeights.getGainCorrection(sector, row, pad); }
 
   /// \return returns if channel is tagged by the dead map
   /// \param sector tpc sector
@@ -209,6 +216,13 @@ class CalibdEdxContainer : public o2::gpu::FlatObject
   /// setting the gain map map from a CalDet
   void setGainMapResidual(const CalDet<float>& gainMapResidual, const float minResidualGain = 0.7f, const float maxResidualGain = 1.3f);
 
+  /// setting the weights of the clusters in the truncated mean from the relative width of the charge per pad: 1 / width^2, normalized to 1 for the typical pad of OROC3
+  /// pads without a measured width are weighted with their length
+  /// \param sigmaMap CalDet containing the width of the charge per pad (SigmaMap of the residual gain map from tracks), nullptr: all pads are weighted with their length
+  /// \param gainMapResidual CalDet containing the residual gain, the width relative to it is used
+  /// \param excludedStacks GEM stacks which get no weight
+  void setPadWeights(const CalDet<float>* sigmaMap, const CalDet<float>* gainMapResidual, const std::vector<StackID>& excludedStacks = {});
+
   /// setting default zero suppression threshold map (all values are set to getMinZeroSupresssionThreshold())
   /// \param fileName input file containing the CalDet map
   void setDefaultZeroSupresssionThreshold();
@@ -241,6 +255,7 @@ class CalibdEdxContainer : public o2::gpu::FlatObject
   o2::gpu::TPCPadGainCalib mThresholdMap{};                         ///< calibration object containing the zero suppression threshold map
   o2::gpu::TPCPadGainCalib mGainMap{};                              ///< calibration object containing the gain map
   o2::gpu::TPCPadGainCalib mGainMapResidual{};                      ///< calibration object containing the residual gain map
+  o2::gpu::TPCPadGainCalib mPadWeights{};                           ///< weights of the clusters in the truncated mean
   o2::gpu::TPCPadBitMap mDeadChannelMap{};                          ///< calibration object containing the residual gain map
   CalibdEdxCorrection mCalibResidualdEdx{};                         ///< calibration for the residual dE/dx correction
   bool mApplyFullGainMap{false};                                    ///< if set to true the cluster charge will be corrected with the full gain map (when the gain map was not applied during the clusterizer)
@@ -281,7 +296,7 @@ class CalibdEdxContainer : public o2::gpu::FlatObject
   CalDet<float> processThresholdMap(const CalDet<float>& thresholdMap, const float maxThreshold, const int32_t nPadsInRowCl = 2, const int32_t nPadsInPadCl = 2) const;
 #endif
 
-  ClassDefNV(CalibdEdxContainer, 3);
+  ClassDefNV(CalibdEdxContainer, 4);
 };
 
 } // namespace o2::tpc

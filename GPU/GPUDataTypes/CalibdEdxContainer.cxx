@@ -15,6 +15,10 @@
 #ifndef GPUCA_STANDALONE
 #include "TFile.h"
 #include "TPCBase/CalDet.h"
+#include "GPUTPCGeometry.h"
+#include <array>
+#include <cmath>
+#include <vector>
 #endif
 
 #include "GPUCommonLogger.h"
@@ -35,6 +39,7 @@ void CalibdEdxContainer::cloneFromObject(const CalibdEdxContainer& obj, char* ne
   mThresholdMap = obj.mThresholdMap;
   mGainMap = obj.mGainMap;
   mGainMapResidual = obj.mGainMapResidual;
+  mPadWeights = obj.mPadWeights;
   mDeadChannelMap = obj.mDeadChannelMap;
   mApplyFullGainMap = obj.mApplyFullGainMap;
   mCalibsLoad = obj.mCalibsLoad;
@@ -295,6 +300,69 @@ void CalibdEdxContainer::setGainMapResidual(const CalDet<float>& gainMapResidual
 {
   o2::gpu::TPCPadGainCalib gainMapResTmp(gainMapResidual, minResidualGain, maxResidualGain, false);
   mGainMapResidual = gainMapResTmp;
+}
+
+void CalibdEdxContainer::setPadWeights(const CalDet<float>* sigmaMap, const CalDet<float>* gainMapResidual, const std::vector<StackID>& excludedStacks)
+{
+  constexpr int32_t NStacks = 4;
+  constexpr float MinGain = 0.2f;  // pads with a smaller residual gain have no usable width
+  constexpr float MinWidth = 0.7f; // smallest and largest width relative to the median of the stack, against outliers of single pads
+  constexpr float MaxWidth = 3.f;
+  constexpr float MaxWeight = 4.f; // range of the stored values, the resolution is 16 bits
+  const float maxPadHeight = GPUTPCGeometry::PadHeight(GPUTPCGeometry::NROWS - 1);
+
+  TPCPadGainCalib weights;
+  weights.setMinCorrectionFactor(0.f);
+  weights.setMaxCorrectionFactor(MaxWeight);
+
+  // relative width of the charge, 0 if it was not measured
+  auto getWidth = [sigmaMap, gainMapResidual, &weights](const int32_t sector, const int32_t row, const int32_t pad) {
+    if (!sigmaMap || !gainMapResidual) {
+      return 0.f;
+    }
+    const int32_t globalPad = weights.globalPad(row, pad);
+    const float sigma = sigmaMap->getValue(sector, globalPad);
+    const float gain = gainMapResidual->getValue(sector, globalPad);
+    return (std::isfinite(sigma) && std::isfinite(gain) && sigma > 0.f && gain > MinGain) ? sigma / gain : 0.f;
+  };
+
+  std::array<std::vector<float>, NStacks> widths;
+  for (int32_t sector = 0; sector < o2::tpc::constants::MAXSECTOR; ++sector) {
+    for (int32_t row = 0; row < GPUTPCGeometry::NROWS; ++row) {
+      for (int32_t pad = 0; pad < GPUTPCGeometry::NPads(row); ++pad) {
+        if (const float width = getWidth(sector, row, pad); width > 0.f) {
+          widths[GPUTPCGeometry::GetROC(row)].emplace_back(width);
+        }
+      }
+    }
+  }
+  std::array<float, NStacks> median{};
+  for (int32_t stack = 0; stack < NStacks; ++stack) {
+    if (auto& w = widths[stack]; !w.empty()) {
+      std::nth_element(w.begin(), w.begin() + w.size() / 2, w.end());
+      median[stack] = w[w.size() / 2];
+    }
+  }
+  const bool useWidth = std::all_of(median.begin(), median.end(), [](const float m) { return m > 0.f; });
+  if (!useWidth) {
+    LOGP(warning, "No width of the charge per pad available, the clusters are weighted with the length of the pads in the dE/dx");
+  }
+
+  for (int32_t sector = 0; sector < o2::tpc::constants::MAXSECTOR; ++sector) {
+    for (int32_t row = 0; row < GPUTPCGeometry::NROWS; ++row) {
+      const int32_t stack = GPUTPCGeometry::GetROC(row);
+      const bool excluded = std::any_of(excludedStacks.begin(), excludedStacks.end(), [sector, stack](const StackID& s) { return s.sector == sector && static_cast<int32_t>(s.type) == stack; });
+      for (int32_t pad = 0; pad < GPUTPCGeometry::NPads(row); ++pad) {
+        float weight = GPUTPCGeometry::PadHeight(row) / maxPadHeight;
+        if (const float width = getWidth(sector, row, pad); useWidth && width > 0.f) {
+          const float relative = median[NStacks - 1] / (median[stack] * std::clamp(width / median[stack], MinWidth, MaxWidth));
+          weight = relative * relative;
+        }
+        weights.setGainCorrection(sector, row, pad, excluded ? 0.f : weight);
+      }
+    }
+  }
+  mPadWeights = weights;
 }
 
 void CalibdEdxContainer::loadPolTopologyCorrectionFromFile(std::string_view fileName)

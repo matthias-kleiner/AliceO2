@@ -42,13 +42,20 @@ class GPUdEdx
   static GPUglobalconstexpr() size_t MAX_NCL = GPUTPCGeometry::NROWS;
 
  private:
-  GPUd() float GetSortTruncMean(GPUCA_PAR_DEDX_STORAGE_TYPE_A* array, int32_t count, int32_t trunclow, int32_t trunchigh);
+  struct WeightedCharge {
+    GPUCA_PAR_DEDX_STORAGE_TYPE_A charge;
+    GPUCA_PAR_DEDX_STORAGE_TYPE_A weight; // weight in the truncated mean, 1 if dEdxUsePadWeights is off
+  };
+
+  GPUd() float GetSortTruncMean(WeightedCharge* array, int32_t count, int32_t trunclow, int32_t trunchigh, bool weighted);
   GPUd() void checkSubThresh(int32_t roc);
 
-  GPUCA_PAR_DEDX_STORAGE_TYPE_A mChargeTot[MAX_NCL]; // No need for default, just some memory
-  GPUCA_PAR_DEDX_STORAGE_TYPE_A mChargeMax[MAX_NCL]; // No need for default, just some memory
+  WeightedCharge mChargeTot[MAX_NCL]; // No need for default, just some memory
+  WeightedCharge mChargeMax[MAX_NCL]; // No need for default, just some memory
   float mSubThreshMinTot = 0.f;
   float mSubThreshMinMax = 0.f;
+  float mWeightSum = 0.f; // of the clusters in the current ROC, the rows below threshold get their mean weight
+  uint8_t mWeightCount = 0;
   uint8_t mNClsROC[4] = {0};
   uint8_t mNClsROCSubThresh[4] = {0};
   uint8_t mCount = 0;
@@ -60,9 +67,10 @@ GPUdi() void GPUdEdx::checkSubThresh(int32_t roc)
 {
   if (roc != mLastROC) {
     if (mNSubThresh && mCount + mNSubThresh <= MAX_NCL) {
+      const float weight = mWeightCount ? mWeightSum / mWeightCount : 1.f;
       for (int32_t i = 0; i < mNSubThresh; i++) {
-        mChargeTot[mCount] = (GPUCA_PAR_DEDX_STORAGE_TYPE_A)mSubThreshMinTot;
-        mChargeMax[mCount++] = (GPUCA_PAR_DEDX_STORAGE_TYPE_A)mSubThreshMinMax;
+        mChargeTot[mCount] = {(GPUCA_PAR_DEDX_STORAGE_TYPE_A)mSubThreshMinTot, (GPUCA_PAR_DEDX_STORAGE_TYPE_A)weight};
+        mChargeMax[mCount++] = {(GPUCA_PAR_DEDX_STORAGE_TYPE_A)mSubThreshMinMax, (GPUCA_PAR_DEDX_STORAGE_TYPE_A)weight};
       }
       mNClsROC[mLastROC] += mNSubThresh;
       mNClsROCSubThresh[mLastROC] += mNSubThresh;
@@ -70,6 +78,8 @@ GPUdi() void GPUdEdx::checkSubThresh(int32_t roc)
     mNSubThresh = 0;
     mSubThreshMinTot = 1e10f;
     mSubThreshMinMax = 1e10f;
+    mWeightSum = 0.f;
+    mWeightCount = 0;
   }
 
   mLastROC = roc;
@@ -131,8 +141,11 @@ GPUdnii() void GPUdEdx::fillCluster(float qtot, float qmax, int32_t padRow, uint
   qmax /= residualGainMapGain;
   qtot /= residualGainMapGain;
 
-  mChargeTot[mCount] = (GPUCA_PAR_DEDX_STORAGE_TYPE_A)qtot;
-  mChargeMax[mCount++] = (GPUCA_PAR_DEDX_STORAGE_TYPE_A)qmax;
+  const float weight = calibContainer->getPadWeight(sector, padRow, padPos);
+  mChargeTot[mCount] = {(GPUCA_PAR_DEDX_STORAGE_TYPE_A)qtot, (GPUCA_PAR_DEDX_STORAGE_TYPE_A)weight};
+  mChargeMax[mCount++] = {(GPUCA_PAR_DEDX_STORAGE_TYPE_A)qmax, (GPUCA_PAR_DEDX_STORAGE_TYPE_A)weight};
+  mWeightSum += weight;
+  mWeightCount++;
   mNClsROC[roc]++;
   mSubThreshMinTot = CAMath::Min(mSubThreshMinTot, qtot);
   mSubThreshMinMax = CAMath::Min(mSubThreshMinMax, qmax);
@@ -141,8 +154,8 @@ GPUdnii() void GPUdEdx::fillCluster(float qtot, float qmax, int32_t padRow, uint
     float padlx = geo.Row2X(padRow);
     float padly = geo.LinearPad2Y(sector, padRow, padPos);
     o2::utils::DebugStreamer::instance()->getStreamer("debug_dedx", "UPDATE") << o2::utils::DebugStreamer::instance()->getUniqueTreeName("tree_dedx").data()
-                                                                              << "qTot=" << mChargeTot[mCount - 1]
-                                                                              << "qMax=" << mChargeMax[mCount - 1]
+                                                                              << "qTot=" << mChargeTot[mCount - 1].charge
+                                                                              << "qMax=" << mChargeMax[mCount - 1].charge
                                                                               << "region=" << region
                                                                               << "padRow=" << padRow
                                                                               << "sector=" << sector
@@ -162,6 +175,7 @@ GPUdnii() void GPUdEdx::fillCluster(float qtot, float qmax, int32_t padRow, uint
                                                                               << "qTotResidualCorr=" << qTotResidualCorr
                                                                               << "residualGainMapGain=" << residualGainMapGain
                                                                               << "fullGainMapGain=" << fullGainMapGain
+                                                                              << "padWeight=" << weight
                                                                               << "iTrk=" << iTrk
                                                                               << "flags=" << flags
                                                                               << "clqTot=" << clqTot
