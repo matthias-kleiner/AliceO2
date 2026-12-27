@@ -57,6 +57,8 @@ o2_add_library(TPCCalibration
                        src/TPCMShapeCorrection.cxx
                        src/DigitAdd.cxx
                        src/CorrectdEdxDistortions.cxx
+                       src/CorrectdEdxOverlaps.cxx
+                       src/dEdxOverlapParam.cxx
                        src/PressureTemperatureHelper.cxx
                        src/CMVContainer.cxx
                        src/CorrectionMapsLoader.cxx
@@ -119,6 +121,8 @@ o2_target_root_dictionary(TPCCalibration
                                   include/TPCCalibration/TPCMShapeCorrection.h
                                   include/TPCCalibration/DigitAdd.h
                                   include/TPCCalibration/CorrectdEdxDistortions.h
+                                  include/TPCCalibration/CorrectdEdxOverlaps.h
+                                  include/TPCCalibration/dEdxOverlapParam.h
                                   include/TPCCalibration/PressureTemperatureHelper.h
                                   include/TPCCalibration/CMVContainer.h
                                   include/TPCCalibration/CorrectionMapsLoader.h
