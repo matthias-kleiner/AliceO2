@@ -21,6 +21,7 @@
 #include "Framework/DeviceSpec.h"
 #include "DataFormatsCTP/LumiInfo.h"
 #include "TTree.h"
+#include <algorithm>
 
 using namespace o2::tpc;
 using namespace o2::framework;
@@ -69,12 +70,20 @@ void CorrectionMapsLoader::updateInstLumi(float tpcScaler, const o2::ctp::LumiIn
     }
   }
 
+  if (getLumiScaleMode() == LumiScaleMode::NoCorrection || getLumiScaleMode() == LumiScaleMode::StaticMapOnly) {
+    return; // there is no map to scale
+  }
+
   if (getLumiScaleType() == LumiScaleType::TPCScaler || mIDC2CTPFallbackActive) {
     // check if tpcScaler is valid and CTP fallback is allowed
     if (tpcScaler < 0.f) {
-      const bool hasMeanValues = mCorrMap && mCorrMapRef && mCorrMap->isIDCSet() && mCorrMapRef->isIDCSet() && mCorrMap->isLumiSet() && mCorrMapRef->isLumiSet();
+      const bool hasMeanValues = mCorrMap && mCorrMapRef && mCorrMap->isIDCSet() && mCorrMapRef->isIDCSet() && mCorrMapRef->isLumiSet() && areMeanValuesValid(mCorrMap->getLumi(), mCorrMapRef->getLumi());
       if (hasMeanValues && mLumiCTPValid) {
         LOGP(info, "Invalid TPC scaler value {} received for IDC-based scaling! Using CTP fallback", tpcScaler);
+        if (!mIDC2CTPFallbackActive) {
+          mMeanIDC = getMeanLumi();
+          mMeanIDCRef = getMeanLumiRef();
+        }
         mIDC2CTPFallbackActive = true;
         setMeanLumi(mCorrMap->getLumi(), false);
         setMeanLumiRef(mCorrMapRef->getLumi());
@@ -89,10 +98,7 @@ void CorrectionMapsLoader::updateInstLumi(float tpcScaler, const o2::ctp::LumiIn
       if (mIDC2CTPFallbackActive) {
         // reset back to normal operation
         LOGP(info, "Valid TPC scaler value {} received, switching back to IDC-based scaling", tpcScaler);
-        mIDC2CTPFallbackActive = false;
-        setMeanLumi(mCorrMap->getIDC(), false);
-        setMeanLumiRef(mCorrMapRef->getIDC());
-        setLumiScaleType(LumiScaleType::TPCScaler);
+        stopCTPFallback();
       }
       // correct IDC received
       setInstLumi(tpcScaler);
@@ -111,6 +117,35 @@ void CorrectionMapsLoader::updateInstLumi(float tpcScaler, const o2::ctp::LumiIn
       disableScalingForTF();
     }
   }
+
+  const bool isScaled = getLumiScaleType() == LumiScaleType::CTPLumi || getLumiScaleType() == LumiScaleType::TPCScaler;
+  if (isScaled && !areMeanValuesValid(getMeanLumi(), getMeanLumiRef())) {
+    constexpr int MaxWarnings = 5;
+    static int nWarnings = 0;
+    if (nWarnings < MaxWarnings) {
+      LOGP(warning, "No valid mean value for the scaling of the correction maps (map: {}, reference map: {}), using the mean map without scaling, warning {} of {}", getMeanLumi(), getMeanLumiRef(), ++nWarnings, MaxWarnings);
+    }
+    disableScalingForTF();
+  }
+}
+
+//________________________________________________________
+bool CorrectionMapsLoader::areMeanValuesValid(float meanLumi, float meanLumiRef) const
+{
+  const bool isDerivative = getLumiScaleMode() == LumiScaleMode::DerivativeMap || getLumiScaleMode() == LumiScaleMode::DerivativeMapMC;
+  return meanLumi > 0.f && (!isDerivative || meanLumiRef > 0.f);
+}
+
+//________________________________________________________
+void CorrectionMapsLoader::stopCTPFallback()
+{
+  if (!mIDC2CTPFallbackActive) {
+    return;
+  }
+  mIDC2CTPFallbackActive = false;
+  setLumiScaleType(LumiScaleType::TPCScaler);
+  setMeanLumi(mMeanIDC, false);
+  setMeanLumiRef(mMeanIDCRef);
 }
 
 //________________________________________________________
@@ -169,6 +204,7 @@ void CorrectionMapsLoader::addOption(std::vector<ConfigParamSpec>& options, Conf
 bool CorrectionMapsLoader::accountCCDBInputs(const ConcreteDataMatcher& matcher, void* obj)
 {
   if (matcher == ConcreteDataMatcher(o2::header::gDataOriginTPC, "CorrMap", 0)) {
+    stopCTPFallback(); // new maps are treated with the requested scaling type, the fallback is decided again for this TF
     setCorrMap((o2::gpu::TPCFastTransform*)obj);
     mCorrMap->rectifyAfterReadingFromFile();
     mCorrMap->setCTP2IDCFallBackThreshold(o2::tpc::CorrMapParam::Instance().CTP2IDCFallBackThreshold);
@@ -190,14 +226,16 @@ bool CorrectionMapsLoader::accountCCDBInputs(const ConcreteDataMatcher& matcher,
     if (mCheckCTPIDCConsistency) {
       checkMeanScaleConsistency(mapMeanRate, mCorrMap->getCTP2IDCFallBackThreshold());
     }
-    if (getMeanLumiOverride() == 0 && mapMeanRate >= 0.) { // also for 0, otherwise the mean of the previous map would be kept
-      setMeanLumi(mapMeanRate, false);
+    if (getMeanLumiOverride() == 0) {
+      // 0 if the map has no valid mean value: never keep the one of the previous map, and a negative value would switch off all corrections
+      setMeanLumi(std::max(mapMeanRate, 0.f), false);
     }
     LOGP(debug, "MeanLumiOverride={} MeanLumiMap={} -> meanLumi = {}", getMeanLumiOverride(), mapMeanRate, getMeanLumi());
     setUpdatedMap();
     return true;
   }
   if (matcher == ConcreteDataMatcher(o2::header::gDataOriginTPC, "CorrMapRef", 0)) {
+    stopCTPFallback();
     setCorrMapRef((o2::gpu::TPCFastTransform*)obj);
     mCorrMapRef->rectifyAfterReadingFromFile();
     mCorrMapRef->setCTP2IDCFallBackThreshold(o2::tpc::CorrMapParam::Instance().CTP2IDCFallBackThreshold);
@@ -227,6 +265,7 @@ bool CorrectionMapsLoader::accountCCDBInputs(const ConcreteDataMatcher& matcher,
     return true;
   }
   if (matcher == ConcreteDataMatcher(o2::header::gDataOriginTPC, "CorrMapParam", 0)) {
+    stopCTPFallback();
     const auto& par = o2::tpc::CorrMapParam::Instance();
     mMeanLumiOverride = par.lumiMean; // negative value switches off corrections !!!
     mMeanLumiRefOverride = par.lumiMeanRef;

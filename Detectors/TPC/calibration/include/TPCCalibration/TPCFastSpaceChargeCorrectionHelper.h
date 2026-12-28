@@ -194,7 +194,7 @@ class TPCFastSpaceChargeCorrectionHelper
   bool isDebugMirrorAdata2C() const { return mDebugMirrorAdata2C; }
 
  private:
-  /// check if two corrections have the same grid: the knots of all rows at the same positions, the same scaling towards the readout
+  /// check if two corrections have the same grid: the knots of all rows at the same positions and with the same internal coordinates, the same scaling towards the readout
   static bool isSameGrid(const o2::gpu::TPCFastSpaceChargeCorrection& corr1, const o2::gpu::TPCFastSpaceChargeCorrection& corr2);
 
   /// geometry initialization

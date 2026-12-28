@@ -1590,6 +1590,17 @@ bool TPCFastSpaceChargeCorrectionHelper::isSameGrid(const o2::gpu::TPCFastSpaceC
         spline1.getGridX2().getNumberOfKnots() != spline2.getGridX2().getNumberOfKnots()) {
       return false;
     }
+    // the derivatives are stored in units of the internal coordinates: these have to be the same too
+    for (int i = 0; i < spline1.getGridX1().getNumberOfKnots(); i++) {
+      if (spline1.getGridX1().getKnot(i).getU() != spline2.getGridX1().getKnot(i).getU()) {
+        return false;
+      }
+    }
+    for (int i = 0; i < spline1.getGridX2().getNumberOfKnots(); i++) {
+      if (spline1.getGridX2().getKnot(i).getU() != spline2.getGridX2().getKnot(i).getU()) {
+        return false;
+      }
+    }
     const auto& info1 = corr1.getRowInfo(row);
     const auto& info2 = corr2.getRowInfo(row);
     for (const auto& [grid1, grid2] : {std::pair{&info1.gridMeasured, &info2.gridMeasured}, std::pair{&info1.gridReal, &info2.gridReal}}) {

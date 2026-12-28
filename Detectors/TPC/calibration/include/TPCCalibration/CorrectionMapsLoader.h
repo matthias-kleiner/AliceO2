@@ -70,9 +70,17 @@ class CorrectionMapsLoader : public o2::gpu::CorrectionMapsHelper
   /// use the mean map as it is: instantaneous value = mean value of the map
   void disableScalingForTF() { setInstLumi(getMeanLumi()); }
 
+  /// \return true if the maps can be scaled with these mean values: the one of the map has to be > 0, and in the derivative mode also the one of the derivative map (normalization)
+  bool areMeanValuesValid(float meanLumi, float meanLumiRef) const;
+
+  /// go back from the temporary CTP scaling to the IDC scaling, does nothing if the fallback is not active
+  void stopCTPFallback();
+
   float mInstLumiCTPFactor = 1.0;                   // multiplicative factor for inst. lumi
   int mLumiCTPSource = 0;                           // 0: main, 1: alternative CTP lumi source
   bool mIDC2CTPFallbackActive = false;              // flag indicating that fallback from IDC to CTP scaling is active
+  float mMeanIDC = 0.f;                             // mean value of the map for the IDC scaling, kept while the fallback is active
+  float mMeanIDCRef = 0.f;                          // mean value of the ref map for the IDC scaling, kept while the fallback is active
   bool mLumiCTPValid = false;                       // flag indicating that a CTP lumi (measured or override value) was received
   o2::tpc::SectorEdgeFluctuations mSecEdgeFlucInfo; // definition of sector edge fluctuation distortion map scaling
   bool mApplySecEdgeFlucCorr = true;                // flag indicating if sector edge fluctuation correction is enabled
