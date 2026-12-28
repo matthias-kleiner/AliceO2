@@ -28,6 +28,10 @@
 #include "TPCClusterDecompressionFilter.inc"
 #include "TPCCalibration/VDriftHelper.h"
 #include "DetectorsBase/GRPGeomHelper.h"
+#include <algorithm>
+#ifdef WITH_OPENMP
+#include <omp.h>
+#endif
 
 using namespace o2::framework;
 using namespace o2::header;
@@ -144,7 +148,16 @@ void EntropyEncoderSpec::run(ProcessingContext& pc)
 
   if (mSelIR) {
     mCTFCoder.setSelectedIRFrames(pc.inputs().get<gsl::span<o2::dataformats::IRFrame>>("selIRFrames"));
-    auto chkFunc = [&](const o2::InteractionRecord& chkVal, float chkExt) { return mCTFCoder.getIRFramesSelector().check(o2::dataformats::IRFrame(chkVal, chkVal + 1), chkExt, 0) < 0; };
+    // the selector remembers the last checked frame: each thread of the filter needs its own one
+    std::vector<o2::utils::IRFrameSelector> selectors(std::max(1u, mNThreads), mCTFCoder.getIRFramesSelector());
+    auto chkFunc = [&selectors](const o2::InteractionRecord& chkVal, float chkExt) {
+#ifdef WITH_OPENMP
+      auto& selector = selectors[omp_get_thread_num()];
+#else
+      auto& selector = selectors[0];
+#endif
+      return selector.check(o2::dataformats::IRFrame(chkVal, chkVal + 1), chkExt, 0) < 0;
+    };
     const auto& tinfo = pc.services().get<o2::framework::TimingInfo>();
     o2::gpu::TPCClusterDecompressionFilter::runFilter(*mParam, *mFastTransform, clusters, clustersFiltered, rejectHits, rejectTracks, rejectTrackHits, rejectTrackHitsReduced, tmpBuffer, mNThreads, tinfo.firstTForbit, chkFunc, mEtaFactor, mMaxZ);
   }

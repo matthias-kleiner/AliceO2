@@ -97,6 +97,13 @@ o2_add_test(GPUCATracking
             SOURCES test/testGPUCATracking.cxx
             ENVIRONMENT O2_ROOT=${CMAKE_BINARY_DIR}/stage)
 
+o2_add_test(ZSDecoderTrigger
+            COMPONENT_NAME tpc
+            LABELS tpc
+            PUBLIC_LINK_LIBRARIES O2::TPCReconstruction O2::GPUO2Interface
+            SOURCES test/testTPCZSDecoderTrigger.cxx
+            ENVIRONMENT O2_ROOT=${CMAKE_BINARY_DIR}/stage)
+
 o2_add_test(GPUTPCGeometry
             COMPONENT_NAME tpc
             LABELS tpc
