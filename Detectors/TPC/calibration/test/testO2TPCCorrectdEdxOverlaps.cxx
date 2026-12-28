@@ -228,6 +228,20 @@ BOOST_AUTO_TEST_CASE(ShortTrackOnCompleteTrack)
   }
 }
 
+BOOST_AUTO_TEST_CASE(TwoCopiesOnCompleteTrack)
+{
+  Event event;
+  const auto isFound = [](int row) { return row >= 20 && row < 40 && row % 2 == 0; };
+  event.addTrack(1.f, 1000.f, always);
+  event.addTrack(1.1f, 1000.f, isFound);
+  event.addTrack(1.1f, 1000.f, isFound); // at the same place: both are the same particle as the complete track
+  event.build();
+  BOOST_CHECK_EQUAL(event.overlaps.getNSameParticle(), 2);
+  for (const auto& overlap : event.overlaps.getOverlaps(0)) {
+    BOOST_CHECK_EQUAL(overlap.tracks, 0.f);
+  }
+}
+
 BOOST_AUTO_TEST_CASE(SplitClusterOfNeighbour)
 {
   constexpr int Row = 30;

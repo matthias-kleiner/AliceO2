@@ -121,12 +121,15 @@ class CorrectdEdxOverlaps
   struct Buffers {
     std::array<std::vector<RowPoint>, Geo::NROWS> points; ///< sorted in time
     std::vector<Hit> hits;
-    std::vector<uint8_t> peaks; ///< map of the peaks of the clusters of a row in pad and time, all 0 between two rows
+    std::vector<uint8_t> peaks; ///< map of the peaks of the clusters of a row, one bit per pad and time bin, all 0 between two rows
     std::vector<uint8_t> attached;
     std::vector<std::pair<float, int>> freeClusters; ///< time and index
     std::vector<const RowPoint*> nearTracks;
     std::vector<int> nearFree;
     std::vector<uint64_t> pairs;
+    std::vector<uint32_t> closest;
+    std::vector<uint32_t> firstOfBin; ///< for the sorting in time
+    std::vector<RowPoint> sorted;     ///< for the sorting in time
     size_t getMemory() const;
   };
 
@@ -135,6 +138,8 @@ class CorrectdEdxOverlaps
 
   /// positions of all tracks in the rows of a sector, from their clusters and between them; sets the weights of the clusters
   void fillPoints(int sector, Buffers& buffers);
+
+  static void sortInTime(std::vector<RowPoint>& points, Buffers& buffers);
 
   /// tracks which have no cluster next to the cluster of another track
   void findPairs(int sector, Buffers& buffers) const;

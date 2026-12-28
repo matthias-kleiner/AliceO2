@@ -15,8 +15,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <numeric>
 #include <thread>
 #include "DataFormatsTPC/Constants.h"
 #include "DataFormatsTPC/PIDResponse.h"
@@ -30,17 +33,74 @@ namespace
 constexpr int Window = 2; // the cluster finder uses the peak +- 2 pads and time bins (InnerNeighbors and OuterNeighbors in CfConsts.h)
 constexpr int NWindow = 2 * Window + 1;
 constexpr int Margin = 2 * Window; // of the map of the peaks
+constexpr int NAround = 2 * Margin + 1; // pads and time bins around a peak which matter for its share of the charge
 
 using Pulse = std::array<float, NWindow>;
+
+/// number of peaks in 3 and in 5 pads around every pad of the window, for all combinations of peaks in the NAround pads of a time bin. One byte per pad of the window, so that the counts of several time bins are added at once
+class PeakCounts
+{
+ public:
+  PeakCounts()
+  {
+    for (uint32_t peaks = 0; peaks < mInner.size(); ++peaks) {
+      for (int iPad = 0; iPad < NWindow; ++iPad) {
+        mInner[peaks] |= static_cast<uint64_t>(std::popcount((peaks >> (iPad + 1)) & 0b111u)) << (8 * iPad);
+        mAll[peaks] |= static_cast<uint64_t>(std::popcount((peaks >> iPad) & 0b11111u)) << (8 * iPad);
+      }
+    }
+  }
+  uint64_t getInner(const uint32_t peaks) const { return mInner[peaks]; }
+  uint64_t getAll(const uint32_t peaks) const { return mAll[peaks]; }
+
+ private:
+  std::array<uint64_t, 1 << NAround> mInner{};
+  std::array<uint64_t, 1 << NAround> mAll{};
+};
+const PeakCounts peakCounts;
+
+/// error function from a table with second-order expansion around the closest entry: as exact as std::erf in single precision (1e-7) and several times faster
+class FastErf
+{
+ public:
+  FastErf()
+  {
+    for (int i = 0; i <= NBins; ++i) {
+      const double x = static_cast<double>(i) / BinsPerUnit;
+      mValue[i] = std::erf(x);
+      mSlope[i] = 2. / std::sqrt(M_PI) * std::exp(-x * x);
+    }
+  }
+
+  float operator()(const float x) const
+  {
+    const float absX = std::abs(x);
+    if (absX >= Max) {
+      return std::copysign(1.f, x);
+    }
+    const int bin = static_cast<int>(absX * BinsPerUnit + 0.5f);
+    const float centre = bin * (1.f / BinsPerUnit);
+    const float d = absX - centre;
+    return std::copysign(mValue[bin] + d * mSlope[bin] * (1.f - d * centre), x);
+  }
+
+ private:
+  static constexpr int BinsPerUnit = 256;
+  static constexpr float Max = 4.f; // erf is 1 in single precision from 3.9 on
+  static constexpr int NBins = static_cast<int>(Max) * BinsPerUnit;
+  std::array<float, NBins + 1> mValue{};
+  std::array<float, NBins + 1> mSlope{};
+};
+const FastErf fastErf;
 
 /// fraction of a Gaussian in the bins of the window around centre
 Pulse getPulse(const float mean, const float sigma, const int centre)
 {
   Pulse pulse{};
   const float scale = 1.f / (sigma * std::sqrt(2.f));
-  float low = std::erf((centre - Window - 0.5f - mean) * scale);
+  float low = fastErf((centre - Window - 0.5f - mean) * scale);
   for (int i = 0; i < NWindow; ++i) {
-    const float high = std::erf((centre - Window + 0.5f + i - mean) * scale);
+    const float high = fastErf((centre - Window + 0.5f + i - mean) * scale);
     pulse[i] = 0.5f * (high - low);
     low = high;
   }
@@ -66,7 +126,7 @@ void forNeighbours(const Points& points, const size_t index, const float window,
 
 size_t CorrectdEdxOverlaps::Buffers::getMemory() const
 {
-  size_t memory = hits.capacity() * sizeof(Hit) + peaks.capacity() + attached.capacity() + freeClusters.capacity() * sizeof(freeClusters[0]) + pairs.capacity() * sizeof(pairs[0]);
+  size_t memory = hits.capacity() * sizeof(Hit) + peaks.capacity() + attached.capacity() + freeClusters.capacity() * sizeof(freeClusters[0]) + pairs.capacity() * sizeof(pairs[0]) + firstOfBin.capacity() * sizeof(firstOfBin[0]) + sorted.capacity() * sizeof(RowPoint);
   for (const auto& row : points) {
     memory += row.capacity() * sizeof(RowPoint);
   }
@@ -229,8 +289,42 @@ void CorrectdEdxOverlaps::fillPoints(const int sector, Buffers& buffers)
     }
   }
   for (auto& row : buffers.points) {
-    std::sort(row.begin(), row.end(), [](const RowPoint& a, const RowPoint& b) { return a.time < b.time; });
+    sortInTime(row, buffers);
   }
+}
+
+void CorrectdEdxOverlaps::sortInTime(std::vector<RowPoint>& points, Buffers& buffers)
+{
+  // first into bins of the time, then the few points of a bin: several times faster than std::sort for the many points of a row
+  constexpr float BinsPerTimeBin = 0.5f;
+  auto getBin = [](const RowPoint& point) { return static_cast<size_t>(std::max(0.f, point.time) * BinsPerTimeBin); };
+  size_t nBins = 0;
+  for (const auto& point : points) {
+    nBins = std::max(nBins, getBin(point) + 1);
+  }
+  auto& first = buffers.firstOfBin;
+  first.assign(nBins + 1, 0);
+  for (const auto& point : points) {
+    ++first[getBin(point) + 1];
+  }
+  std::partial_sum(first.begin(), first.end(), first.begin());
+  auto& sorted = buffers.sorted;
+  sorted.resize(points.size());
+  for (const auto& point : points) {
+    sorted[first[getBin(point)]++] = point;
+  }
+  for (size_t i = 1; i < sorted.size(); ++i) {
+    if (sorted[i].time >= sorted[i - 1].time) {
+      continue;
+    }
+    const RowPoint point = sorted[i];
+    size_t j = i;
+    for (; j > 0 && sorted[j - 1].time > point.time; --j) {
+      sorted[j] = sorted[j - 1];
+    }
+    sorted[j] = point;
+  }
+  points.swap(sorted);
 }
 
 void CorrectdEdxOverlaps::findPairs(const int sector, Buffers& buffers) const
@@ -246,19 +340,24 @@ void CorrectdEdxOverlaps::findPairs(const int sector, Buffers& buffers) const
       const auto& cluster = mClusters->clusters[sector][row][own.cluster];
       const float pad = cluster.getPad();
       const float time = cluster.getTime();
-      int64_t closest = -1;
+      auto& closest = buffers.closest; // several tracks if they are at the same place
+      closest.clear();
       float minDistance = std::numeric_limits<float>::max();
       forNeighbours(points, i, param.windowTime, [&](const RowPoint& other) {
         const float dPad = other.pad - pad;
         const float dTime = other.time - time;
         const float distance = dPad * dPad + 0.5f * dTime * dTime;
-        if (other.track != own.track && (other.cluster < 0 || other.cluster == own.cluster) && std::abs(dPad) < param.maxDistancePadSame && std::abs(dTime) < param.maxDistanceTimeSame && distance < minDistance) {
-          minDistance = distance;
-          closest = other.track;
+        if (other.track == own.track || (other.cluster >= 0 && other.cluster != own.cluster) || std::abs(dPad) >= param.maxDistancePadSame || std::abs(dTime) >= param.maxDistanceTimeSame || distance > minDistance) {
+          return;
         }
+        if (distance < minDistance) {
+          minDistance = distance;
+          closest.clear();
+        }
+        closest.emplace_back(other.track);
       });
-      if (closest >= 0) {
-        buffers.pairs.emplace_back(static_cast<uint64_t>(own.track) << 32 | static_cast<uint64_t>(closest));
+      for (const auto other : closest) {
+        buffers.pairs.emplace_back(static_cast<uint64_t>(own.track) << 32 | other);
       }
     }
   }
@@ -314,11 +413,16 @@ void CorrectdEdxOverlaps::calculateRow(const int sector, const int row, Buffers&
   for (int i = 0; i < nClusters; ++i) {
     maxTime = std::max(maxTime, clusters[i].getTime());
   }
-  const int nPads = Geo::NPads(row) + 1 + 2 * Margin;
-  const int nTimes = static_cast<int>(maxTime) + 2 + 2 * Margin;
+  constexpr int NBytes = 24;   // one bit per pad, next to each other for close time bins; with space to read a word at the last pad
   auto& peaks = buffers.peaks; // all 0 between two calls
-  peaks.resize(std::max(peaks.size(), static_cast<size_t>(nPads) * nTimes), 0);
-  auto getPeak = [&peaks, nTimes](const int pad, const int time) -> uint8_t& { return peaks[static_cast<size_t>(pad + Margin) * nTimes + time + Margin]; };
+  peaks.resize(std::max(peaks.size(), (static_cast<size_t>(maxTime) + 2 + 2 * Margin) * NBytes), 0);
+  auto getByte = [&peaks](const int pad, const int time) -> uint8_t& { return peaks[static_cast<size_t>(time + Margin) * NBytes + (pad + Margin) / 8]; };
+  // bits of the pads from pad - Margin to pad + Margin
+  auto getPads = [&getByte](const int pad, const int time) {
+    uint32_t word = 0;
+    std::memcpy(&word, &getByte(pad - Margin, time), sizeof(word));
+    return (word >> (pad % 8)) & ((1u << NAround) - 1);
+  };
 
   // clusters without track
   auto& attached = buffers.attached;
@@ -331,7 +435,8 @@ void CorrectdEdxOverlaps::calculateRow(const int sector, const int row, Buffers&
   auto& freeClusters = buffers.freeClusters;
   freeClusters.clear();
   for (int i = 0; i < nClusters; ++i) {
-    getPeak(std::lround(clusters[i].getPad()), std::lround(clusters[i].getTime())) = 1;
+    const int pad = std::lround(clusters[i].getPad());
+    getByte(pad, std::lround(clusters[i].getTime())) |= 1 << ((pad + Margin) % 8);
     if (!attached[i]) {
       freeClusters.emplace_back(clusters[i].getTime(), i);
     }
@@ -377,33 +482,37 @@ void CorrectdEdxOverlaps::calculateRow(const int sector, const int row, Buffers&
     const int pad0 = std::lround(clusterPad);
     const int time0 = std::lround(cluster.getTime());
     std::array<Pulse, NWindow> share;
-    for (int iPad = -Window; iPad <= Window; ++iPad) {
-      for (int iTime = -Window; iTime <= Window; ++iTime) {
-        float& value = share[iPad + Window][iTime + Window];
-        if (iPad == 0 && iTime == 0) {
-          value = 1.f;
-          continue;
-        }
-        if (getPeak(pad0 + iPad, time0 + iTime)) {
-          value = 0.f;
-          continue;
-        }
-        int nInner = 0;
-        int nOuter = 0;
-        for (int jPad = -Window; jPad <= Window; ++jPad) {
-          for (int jTime = -Window; jTime <= Window; ++jTime) {
-            if (getPeak(pad0 + iPad + jPad, time0 + iTime + jTime)) {
-              ++((std::abs(jPad) <= 1 && std::abs(jTime) <= 1) ? nInner : nOuter);
-            }
-          }
-        }
-        const bool isInner = std::abs(iPad) <= 1 && std::abs(iTime) <= 1;
-        value = nInner > 0 ? (isInner ? 1.f / nInner : 0.f) : 1.f / std::max(1, nOuter);
-      }
+    std::array<uint32_t, NAround> around; // peaks per time bin, one bit per pad
+    uint32_t others = 0;
+    for (int i = 0; i < NAround; ++i) {
+      around[i] = getPads(pad0, time0 - Margin + i);
+      others |= i == Margin ? around[i] & ~(1u << Margin) : around[i];
     }
-    auto getFraction = [&share, pad0, time0](const float pad, const float time, const float sigmaPad, const float sigmaTime) {
+    const bool isAlone = others == 0; // no other peak: all the charge is counted
+    if (!isAlone) {
+      static constexpr std::array<float, 3 * 3 + 1> InverseInner{0.f, 1.f, 1.f / 2, 1.f / 3, 1.f / 4, 1.f / 5, 1.f / 6, 1.f / 7, 1.f / 8, 1.f / 9};
+      for (int iTime = 0; iTime < NWindow; ++iTime) {
+        const int i = iTime + Window; // in around
+        uint64_t inner = peakCounts.getInner(around[i - 1]) + peakCounts.getInner(around[i]) + peakCounts.getInner(around[i + 1]);
+        uint64_t all = 0;
+        for (int k = i - Window; k <= i + Window; ++k) {
+          all += peakCounts.getAll(around[k]);
+        }
+        for (int iPad = 0; iPad < NWindow; ++iPad, inner >>= 8, all >>= 8) {
+          const int nInner = inner & 0xff;
+          const int nOuter = (all & 0xff) - nInner;
+          const bool isInner = std::abs(iPad - Window) <= 1 && std::abs(iTime - Window) <= 1;
+          share[iPad][iTime] = (around[i] >> (iPad + Window)) & 1u ? 0.f : (nInner > 0 ? (isInner ? InverseInner[nInner] : 0.f) : 1.f / std::max(1, nOuter));
+        }
+      }
+      share[Window][Window] = 1.f; // the cluster itself
+    }
+    auto getFraction = [&share, isAlone, pad0, time0](const float pad, const float time, const float sigmaPad, const float sigmaTime) {
       const auto inPad = getPulse(pad, sigmaPad, pad0);
       const auto inTime = getPulse(time, sigmaTime, time0);
+      if (isAlone) {
+        return std::accumulate(inPad.begin(), inPad.end(), 0.f) * std::accumulate(inTime.begin(), inTime.end(), 0.f);
+      }
       float sum = 0.f;
       for (int iPad = 0; iPad < NWindow; ++iPad) {
         float sumTime = 0.f;
@@ -440,6 +549,6 @@ void CorrectdEdxOverlaps::calculateRow(const int sector, const int row, Buffers&
   }
 
   for (int i = 0; i < nClusters; ++i) {
-    getPeak(std::lround(clusters[i].getPad()), std::lround(clusters[i].getTime())) = 0;
+    getByte(std::lround(clusters[i].getPad()), std::lround(clusters[i].getTime())) = 0;
   }
 }
