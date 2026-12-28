@@ -105,6 +105,9 @@ struct GPURecoWorkflowSpec_CTFFilter;
 struct GPURecoWorkflow_QueueObject;
 } // namespace gpurecoworkflow_internals
 
+/// TPC tracks of the tracker if a further device replaces their dE/dx and sends them as TPC/TRACKS (CorrectdEdxOverlapsSpec)
+inline constexpr o2::header::DataDescription TracksBeforedEdxCorrection{"TRACKSPREDEDX"};
+
 class GPURecoWorkflowSpec : public o2::framework::Task
 {
  public:
@@ -144,6 +147,7 @@ class GPURecoWorkflowSpec : public o2::framework::Task
     bool tpcTriggerHandling = false;
     bool isITS3 = false;
     bool useFilteredOutputSpecs = false;
+    bool tracksBeforedEdxCorrection = false; // send the TPC tracks as TracksBeforedEdxCorrection, for a device which replaces their dE/dx and sends TPC/TRACKS
 
     // NN clusterizer
     bool nnLoadFromCCDB = false;
@@ -178,6 +182,7 @@ class GPURecoWorkflowSpec : public o2::framework::Task
   };
 
   void storeConfigs(o2::framework::ProcessingContext& pc);
+  o2::header::DataDescription tracksDesc() const;                          // Output data description of the TPC tracks
   o2::header::DataDescription filteredDesc(const std::string& name) const; // Output data description, with "F" appended for the filtered output specs
 
   /// initialize TPC options from command line

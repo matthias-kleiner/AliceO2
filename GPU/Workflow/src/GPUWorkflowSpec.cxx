@@ -401,6 +401,11 @@ void GPURecoWorkflowSpec::storeConfigs(ProcessingContext& pc)
   pc.outputs().snapshot(Output{"META", "GPUTRACKER", 0}, md);
 }
 
+o2::header::DataDescription GPURecoWorkflowSpec::tracksDesc() const
+{
+  return mSpecConfig.tracksBeforedEdxCorrection ? TracksBeforedEdxCorrection : filteredDesc("TRACKS");
+}
+
 o2::header::DataDescription GPURecoWorkflowSpec::filteredDesc(const std::string& name) const
 {
   o2::header::DataDescription desc;
@@ -728,7 +733,7 @@ Outputs GPURecoWorkflowSpec::outputs()
     return outputSpecs;
   }
   if (mSpecConfig.outputTracks) {
-    outputSpecs.emplace_back(gDataOriginTPC, filteredDesc("TRACKS"), 0, Lifetime::Timeframe);
+    outputSpecs.emplace_back(gDataOriginTPC, tracksDesc(), 0, Lifetime::Timeframe);
     outputSpecs.emplace_back(gDataOriginTPC, filteredDesc("CLUSREFS"), 0, Lifetime::Timeframe);
   }
   if (mSpecConfig.processMC && mSpecConfig.outputTracks) {

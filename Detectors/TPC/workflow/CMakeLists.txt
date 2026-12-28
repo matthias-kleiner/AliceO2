@@ -30,6 +30,7 @@ o2_add_library(TPCWorkflow
                        src/CalibdEdxSpec.cxx
                        src/CalibratordEdxSpec.cxx
                        src/MIPTrackFilterSpec.cxx
+                       src/CorrectdEdxOverlapsSpec.cxx
                        src/LaserTrackFilterSpec.cxx
                        src/ApplyCCDBCalibSpec.cxx
                        src/ProcessingHelpers.cxx
@@ -202,6 +203,11 @@ o2_add_executable(cmv-test-generator
                 COMPONENT_NAME tpc
                 SOURCES test/test_cmv_generator.cxx
                 PUBLIC_LINK_LIBRARIES O2::TPCWorkflow)
+
+o2_add_executable(correct-dedx-overlaps
+                  COMPONENT_NAME tpc
+                  SOURCES src/tpc-correct-dedx-overlaps.cxx
+                  PUBLIC_LINK_LIBRARIES O2::TPCWorkflow)
 
 o2_add_executable(miptrack-filter
                   COMPONENT_NAME tpc

@@ -67,6 +67,7 @@ void customize(std::vector<ConfigParamSpec>& workflowOptions)
     {"tpc-mc-time-gain", VariantType::Bool, false, {"use time gain calibration for MC (true) or for data (false)"}},
     {"select-ir-frames", VariantType::Bool, false, {"Subscribe to external IR Frames and filter the TPC compressed clusters input accordingly"}},
     {"filtered-output-specs", VariantType::Bool, false, {"use filtered output specs for output DataDescriptions"}},
+    {"tracks-before-dedx-correction", VariantType::Bool, false, {"send the TPC tracks as TPC/TRACKSPREDEDX instead of TPC/TRACKS, needs o2-tpc-correct-dedx-overlaps, which replaces their dE/dx and sends TPC/TRACKS"}},
     {"disable-ctp-lumi-request", o2::framework::VariantType::Bool, false, {"do not request CTP lumi"}},
     {"tpc-compressed-clusters-subspec", VariantType::Int, 0, {"subspec of the TPC/COMPCLUSTERSFLAT output (use non-0 if the TPC entropy encoder shall not take compressed clusters of another source)"}},
   };
@@ -208,6 +209,10 @@ WorkflowSpec defineDataProcessing(ConfigContext const& cfgc)
   cfg.itsStaggered = o2::itsmft::DPLAlpideParamInitializer::isITSStaggeringEnabled(cfgc);
   cfg.itsOverrBeamEst = isEnabled(inputTypes, ioType::MeanVertex);
   cfg.useFilteredOutputSpecs = cfgc.options().get<bool>("filtered-output-specs");
+  cfg.tracksBeforedEdxCorrection = cfgc.options().get<bool>("tracks-before-dedx-correction");
+  if (cfg.tracksBeforedEdxCorrection && cfg.useFilteredOutputSpecs) {
+    throw std::invalid_argument("tracks-before-dedx-correction and filtered-output-specs cannot be used together");
+  }
 
   Inputs ggInputs;
   auto ggRequest = std::make_shared<o2::base::GRPGeomRequest>(false, true, false, true, true, o2::base::GRPGeomRequest::Aligned, ggInputs, true);
