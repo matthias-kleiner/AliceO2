@@ -45,17 +45,19 @@ constexpr float kNoValidCharge = std::numeric_limits<float>::max();
 
 // dEdxSettings::sameRowClusterMethod == 1: one synthesized cluster summing a mergeable group's fragments'
 // qTot/qMax and charge-weighted pad/time
-o2::tpc::ClusterNative buildMergedClusterSum(const std::vector<o2::tpc::ClusterNative>& fragments)
+template <typename Fragments>
+o2::tpc::ClusterNative buildMergedClusterSum(const Fragments& fragments)
 {
   float weightedPadSum = 0.f;
   float weightedTimeSum = 0.f;
   float totalCharge = 0.f;
   uint16_t maxCharge = 0;
 
-  const o2::tpc::ClusterNative& firstCluster = fragments[0];
+  const o2::tpc::ClusterNative& firstCluster = fragments[0].cl;
   o2::tpc::ClusterNative combinedCluster = firstCluster;
 
-  for (const auto& cl : fragments) {
+  for (const auto& fragment : fragments) {
+    const auto& cl = fragment.cl;
     const float clPad = cl.getPad();
     const float clTime = cl.getTime();
     const uint16_t clqTot = cl.getQtot();
@@ -79,7 +81,7 @@ o2::tpc::ClusterNative buildMergedClusterSum(const std::vector<o2::tpc::ClusterN
 }
 } // namespace
 
-const CalculatedEdx::RowFragment& CalculatedEdx::pickDominantFragment(const std::vector<RowFragment>& fragments)
+const CalculatedEdx::RowFragment& CalculatedEdx::pickDominantFragment(std::span<const RowFragment> fragments)
 {
   const RowFragment* dominant = &fragments[0];
   for (const auto& frag : fragments) {
@@ -209,158 +211,113 @@ void CalculatedEdx::fillMissingClusters(int missingClusters[4], const float minC
   }
 }
 
-void CalculatedEdx::handleSameRowClusters(o2::tpc::TrackTPC& track, std::vector<std::pair<unsigned char, unsigned char>>& rowOrder, std::map<std::pair<unsigned char, unsigned char>, std::vector<int>>& clustersByRow, std::set<std::pair<unsigned char, unsigned char>>& mergeableRows, std::map<int, std::tuple<unsigned char, unsigned char, unsigned int>>& clusterReferencesByIndex)
+void CalculatedEdx::groupClustersByRow()
 {
-  // get number of clusters
-  const int nClusters = track.getNClusterReferences();
-
-  // group clusters by (sector, row)
-  for (int iCl = 0; iCl < nClusters; iCl++) {
-    unsigned char sectorIndex = 0;
-    unsigned char rowIndex = 0;
-    unsigned int clusterIndexNumb = 0;
-
-    track.getClusterReference(mClusterReferences, iCl, sectorIndex, rowIndex, clusterIndexNumb);
-
-    const auto rowKey = std::make_pair(sectorIndex, rowIndex);
-    if (clustersByRow.find(rowKey) == clustersByRow.end()) {
-      rowOrder.emplace_back(rowKey);
+  const int nClusters = static_cast<int>(mTrackData.inputClusters.size());
+  mTrackData.groupOfRow.resize(constants::MAXSECTOR * constants::MAXGLOBALPADROW, -1);
+  auto getGroupOfRow = [this](const auto& entry) -> short& { return mTrackData.groupOfRow[entry.sectorIndex * constants::MAXGLOBALPADROW + entry.rowIndex]; };
+  mTrackData.rowGroups.clear();
+  mTrackData.groupOfCluster.resize(nClusters);
+  for (int iCl = 0; iCl < nClusters; ++iCl) {
+    const auto& input = mTrackData.inputClusters[iCl];
+    auto& group = getGroupOfRow(input);
+    if (group < 0) {
+      group = static_cast<short>(mTrackData.rowGroups.size());
+      mTrackData.rowGroups.push_back({input.sectorIndex, input.rowIndex, false, 0, 0});
     }
-
-    // add the cluster index to the corresponding (sector, row) key in clustersByRow
-    clustersByRow[rowKey].emplace_back(iCl);
-
-    // store the reference data in clusterReferencesByIndex
-    clusterReferencesByIndex[iCl] = std::make_tuple(sectorIndex, rowIndex, clusterIndexNumb);
+    mTrackData.groupOfCluster[iCl] = group;
+    ++mTrackData.rowGroups[group].n;
+  }
+  int first = 0;
+  for (auto& group : mTrackData.rowGroups) {
+    getGroupOfRow(group) = -1;
+    group.first = first;
+    first += group.n;
+    group.n = 0;
+  }
+  mTrackData.clusterOrder.resize(nClusters);
+  for (int iCl = 0; iCl < nClusters; ++iCl) {
+    auto& group = mTrackData.rowGroups[mTrackData.groupOfCluster[iCl]];
+    mTrackData.clusterOrder[group.first + group.n++] = iCl;
   }
 
   // flag groups of several clusters that ended up in the same (sector, row) as eligible for
   // dEdxSettings::sameRowClusterMethod to merge but ONLY when they are close in pad and time
-  for (const auto& [rowKey, clusterIndices] : clustersByRow) {
-    if (clusterIndices.size() <= 1) {
+  for (auto& group : mTrackData.rowGroups) {
+    if (group.n <= 1) {
       continue;
     }
-
-    // proximity gate: skip the merge if any pair in the group is farther apart than the pad/time window
     float minPad = 1e9f, maxPad = -1e9f, minTime = 1e9f, maxTime = -1e9f;
-    for (int clusterIdx : clusterIndices) {
-      const o2::tpc::ClusterNative& cl = track.getCluster(mClusterReferences, clusterIdx, *mClusterIndex);
+    for (int i = group.first; i < group.first + group.n; ++i) {
+      const auto& cl = *mTrackData.inputClusters[mTrackData.clusterOrder[i]].cl;
       minPad = std::min(minPad, cl.getPad());
       maxPad = std::max(maxPad, cl.getPad());
       minTime = std::min(minTime, cl.getTime());
       maxTime = std::max(maxTime, cl.getTime());
     }
-    if ((maxPad - minPad) > mSameRowMaxPadDiff || (maxTime - minTime) > mSameRowMaxTimeDiff) {
-      continue; // looper legs / distinct crossings -> keep as separate samples
-    }
-
-    mergeableRows.insert(rowKey);
+    // otherwise looper legs / distinct crossings -> keep as separate samples
+    group.mergeable = (maxPad - minPad) <= mSameRowMaxPadDiff && (maxTime - minTime) <= mSameRowMaxTimeDiff;
   }
 }
 
-void CalculatedEdx::handleSameRowClusters(const std::vector<o2::tpc::ClusterNative>& clusters, const ClInfoVec& clusterInfos, std::vector<std::pair<unsigned char, unsigned char>>& rowOrder, std::map<std::pair<unsigned char, unsigned char>, std::vector<int>>& clustersByRow, std::set<std::pair<unsigned char, unsigned char>>& mergeableRows)
+void CalculatedEdx::gatherRowClusterData(o2::tpc::TrackTPC& track, AverageOccupancy& averageOcc, std::span<const ClusterOverlap> overlaps)
 {
-  const int nClusters = static_cast<int>(clusters.size());
-
-  // group clusters by (sector, row)
-  for (int iCl = 0; iCl < nClusters; iCl++) {
-    const auto rowKey = std::make_pair(clusterInfos[iCl].sectorIndex, clusterInfos[iCl].rowIndex);
-    if (clustersByRow.find(rowKey) == clustersByRow.end()) {
-      rowOrder.emplace_back(rowKey);
-    }
-
-    // add the cluster index to the corresponding (sector, row) key in clustersByRow
-    clustersByRow[rowKey].emplace_back(iCl);
+  const bool refitFailed = refitTrack(track);
+  const int nClusters = track.getNClusterReferences();
+  mTrackData.inputClusters.resize(nClusters);
+  for (int iCl = 0; iCl < nClusters; ++iCl) {
+    unsigned char sectorIndex = 0;
+    unsigned char rowIndex = 0;
+    unsigned int clusterIndexNumb = 0;
+    track.getClusterReference(mClusterReferences, iCl, sectorIndex, rowIndex, clusterIndexNumb);
+    const bool isShared = mRefit && (mTPCRefitterShMap[mClusterIndex->clusterOffset[sectorIndex][rowIndex] + clusterIndexNumb] & o2::gpu::GPUTPCGMMergedTrackHit::flagShared);
+    mTrackData.inputClusters[iCl] = {&mClusterIndex->clusters[sectorIndex][rowIndex][clusterIndexNumb], sectorIndex, rowIndex, isShared};
   }
-
-  // flag groups of several clusters in the same (sector, row) as eligible for dEdxSettings::sameRowClusterMethod to merge, only when they are close in pad and time
-  for (const auto& [rowKey, clusterIndices] : clustersByRow) {
-    if (clusterIndices.size() <= 1) {
-      continue;
-    }
-
-    // proximity gate: skip the merge if any pair in the group is farther apart than the pad/time window
-    float minPad = 1e9f, maxPad = -1e9f, minTime = 1e9f, maxTime = -1e9f;
-    for (int clusterIdx : clusterIndices) {
-      const o2::tpc::ClusterNative& cl = clusters[clusterIdx];
-      minPad = std::min(minPad, cl.getPad());
-      maxPad = std::max(maxPad, cl.getPad());
-      minTime = std::min(minTime, cl.getTime());
-      maxTime = std::max(maxTime, cl.getTime());
-    }
-    if ((maxPad - minPad) > mSameRowMaxPadDiff || (maxTime - minTime) > mSameRowMaxTimeDiff) {
-      continue; // looper legs / distinct crossings -> keep as separate samples
-    }
-
-    mergeableRows.insert(rowKey);
-  }
+  gatherRows(track, refitFailed, averageOcc, overlaps);
 }
 
-void CalculatedEdx::gatherRowClusterData(o2::tpc::TrackTPC& track, std::vector<RowClusterData>& rowData, AverageOccupancy& averageOcc, std::span<const ClusterOverlap> overlaps)
+void CalculatedEdx::gatherRowClusterData(o2::tpc::TrackTPC& track, const std::vector<o2::tpc::ClusterNative>& clusters, const ClInfoVec& clusterInfos, AverageOccupancy& averageOcc, std::span<const ClusterOverlap> overlaps)
 {
-  rowData.clear();
-  averageOcc = AverageOccupancy{};
+  const bool refitFailed = refitTrack(track, clusters, clusterInfos);
+  mTrackData.inputClusters.resize(clusters.size());
+  for (size_t iCl = 0; iCl < clusters.size(); ++iCl) {
+    // isShared cannot be looked up from mTPCRefitterShMap for externally supplied clusters, so it is taken from the info directly
+    mTrackData.inputClusters[iCl] = {&clusters[iCl], clusterInfos[iCl].sectorIndex, clusterInfos[iCl].rowIndex, clusterInfos[iCl].isShared};
+  }
+  gatherRows(track, refitFailed, averageOcc, overlaps);
+}
+
+void CalculatedEdx::gatherRows(o2::tpc::TrackTPC& track, const bool refitFailed, AverageOccupancy& averageOcc, std::span<const ClusterOverlap> overlaps)
+{
   if (mDebug) {
     ++mDebugTrackIndex;
   }
-
-  const bool refitFailed = refitTrack(track);
-
-  // handle same (sector, row) clusters
-  std::vector<std::pair<unsigned char, unsigned char>> rowOrder;
-  std::map<std::pair<unsigned char, unsigned char>, std::vector<int>> clustersByRow;
-  std::set<std::pair<unsigned char, unsigned char>> mergeableRows;
-  std::map<int, std::tuple<unsigned char, unsigned char, unsigned int>> clusterReferencesByIndex;
-
-  handleSameRowClusters(track, rowOrder, clustersByRow, mergeableRows, clusterReferencesByIndex);
-
-  rowData.reserve(rowOrder.size());
-
-  // per-region occupancy, for the average occupancy output
-  std::array<std::vector<unsigned int>, 4> occupancyROC;
-
-  // for tracking missing clusters
-  unsigned char rowIndexOld = 255;
-  unsigned char sectorIndexOld = 255;
-
-  // loop over the clusters in the track's row-traversal order (rowOrder)
-  for (const auto& rowKey : rowOrder) {
-    const auto& clusterIndices = clustersByRow.at(rowKey);
-    const unsigned char rowIndex = rowKey.second;
-    const unsigned char sectorIndex = rowKey.first;
-
-    std::vector<o2::tpc::ClusterNative> fragmentClusters;
-    std::vector<bool> fragmentIsShared;
-    fragmentClusters.reserve(clusterIndices.size());
-    fragmentIsShared.reserve(clusterIndices.size());
-    for (const int clusterIdx : clusterIndices) {
-      fragmentClusters.emplace_back(track.getCluster(mClusterReferences, clusterIdx, *mClusterIndex));
-      const auto& [fragSectorIndex, fragRowIndex, clusterIndexNumb] = clusterReferencesByIndex[clusterIdx];
-      const unsigned int absoluteIndex = mClusterIndex->clusterOffset[fragSectorIndex][fragRowIndex] + clusterIndexNumb;
-      fragmentIsShared.emplace_back(mRefit ? (mTPCRefitterShMap[absoluteIndex] & o2::gpu::GPUTPCGMMergedTrackHit::flagShared) : 0);
-    }
-
-    const bool mergeable = mergeableRows.count(rowKey) > 0;
-    gatherRowClusterDataForRow(track, fragmentClusters, fragmentIsShared, sectorIndex, rowIndex, mergeable, rowIndexOld, sectorIndexOld, occupancyROC, rowData, refitFailed);
-    rowData.back().inputClusterIndices = clusterIndices;
-    setOverlaps(rowData.back(), overlaps);
-    rowIndexOld = rowIndex;
-    sectorIndexOld = sectorIndex;
+  groupClustersByRow();
+  mTrackData.clearRows();
+  for (const auto& group : mTrackData.rowGroups) {
+    gatherRow(track, group, refitFailed, overlaps);
   }
 
-  // calculate average cl occupancy for the track per TPC region; skip clusters where getOccupancy() had no data (sentinel -1)
+  // average cl occupancy for the track per TPC region; skip clusters where getOccupancy() had no data (sentinel -1)
+  averageOcc = AverageOccupancy{};
+  if (!mRefit) {
+    return;
+  }
   double* const averageOccROC[4] = {&averageOcc.IROC, &averageOcc.OROC1, &averageOcc.OROC2, &averageOcc.OROC3};
-  for (int roc = 0; roc < 4; roc++) {
-    unsigned int sumOcc = 0;
-    size_t nValidOcc = 0;
-    for (const unsigned int occ : occupancyROC[roc]) {
-      if (occ != static_cast<unsigned int>(-1)) {
-        sumOcc += occ;
-        ++nValidOcc;
+  unsigned int sumOcc[4] = {0, 0, 0, 0};
+  size_t nValidOcc[4] = {0, 0, 0, 0};
+  for (const auto& row : mTrackData.rows) {
+    const auto samples = row.mergeable ? std::span<const RowFragment>{&mTrackData.merged[row.mergedFragment], 1} : mTrackData.getFragments(row);
+    for (const auto& sample : samples) {
+      if (sample.occupancy != static_cast<unsigned int>(-1)) {
+        sumOcc[row.stackNumber] += sample.occupancy;
+        ++nValidOcc[row.stackNumber];
       }
     }
-    if (nValidOcc > 0) {
-      *averageOccROC[roc] = static_cast<double>(sumOcc) / nValidOcc;
+  }
+  for (int roc = 0; roc < 4; roc++) {
+    if (nValidOcc[roc] > 0) {
+      *averageOccROC[roc] = static_cast<double>(sumOcc[roc]) / nValidOcc[roc];
     }
   }
 }
@@ -474,88 +431,73 @@ bool CalculatedEdx::propagateTrackToX(o2::track::TrackParCov& track, float xPosi
   return check;
 }
 
-void CalculatedEdx::gatherRowClusterDataForRow(o2::tpc::TrackTPC& track, const std::vector<o2::tpc::ClusterNative>& fragmentClusters, const std::vector<bool>& fragmentIsShared, unsigned char sectorIndex, unsigned char rowIndex, bool mergeable, unsigned char rowIndexOld, unsigned char sectorIndexOld, std::array<std::vector<unsigned int>, 4>& occupancyROC, std::vector<RowClusterData>& rowData, bool refitFailed)
+CalculatedEdx::RowFragment CalculatedEdx::getFragment(const o2::tpc::ClusterNative& cl, const unsigned char sectorIndex, const unsigned char rowIndex, const bool isShared) const
 {
-  RowClusterData row;
+  RowFragment frag;
+  frag.cl = cl;
+  frag.isShared = isShared;
+  frag.pad = std::clamp(static_cast<unsigned int>(cl.getPad() + 0.5f), static_cast<unsigned int>(0), Mapper::PADSPERROW[Mapper::REGION[rowIndex]][Mapper::getLocalRowFromGlobalRow(rowIndex)] - 1); // the left side of the pad is defined at e.g. 3.5 and the right side at 4.5
+  frag.occupancy = getOccupancy(cl.getTime());
+  const auto& calib = getCalib();
+  frag.threshold = calib.getZeroSupressionThreshold(sectorIndex, rowIndex, frag.pad);
+  frag.gain = calib.getGain(sectorIndex, rowIndex, frag.pad);
+  frag.gainResidual = calib.getResidualGain(sectorIndex, rowIndex, frag.pad);
+  frag.padWeight = calib.getPadWeight(sectorIndex, rowIndex, frag.pad);
+  return frag;
+}
+
+void CalculatedEdx::gatherRow(o2::tpc::TrackTPC& track, const RowGroup& group, const bool refitFailed, std::span<const ClusterOverlap> overlaps)
+{
+  const unsigned char sectorIndex = group.sectorIndex;
+  const unsigned char rowIndex = group.rowIndex;
+  const RowClusterData* prevRow = mTrackData.rows.empty() ? nullptr : &mTrackData.rows.back();
+  RowClusterData row{};
   row.sectorIndex = sectorIndex;
   row.rowIndex = rowIndex;
-  row.mergeable = mergeable;
+  row.mergeable = group.mergeable;
 
   // get region and stack
   const int region = Mapper::REGION[rowIndex];
-  const CRU cru(Sector(sectorIndex), region);
-  const auto stack = cru.gemStack();
-  StackID stackID{sectorIndex, stack};
-  const int stackNumber = static_cast<int>(stack);
-
+  const auto stack = CRU(Sector(sectorIndex), region).gemStack();
   row.region = region;
   row.stack = stack;
-  row.stackID = stackID;
-  row.stackNumber = stackNumber;
+  row.stackID = StackID{sectorIndex, stack};
+  row.stackNumber = static_cast<int>(stack);
 
-  // per-fragment quantities: pad depends on the individual cluster's own pad, so threshold/gain/gainResidual/occupancy
-  // all looked up by pad, are computed once per fragment here
-  row.fragments.reserve(fragmentClusters.size());
-  for (size_t iFrag = 0; iFrag < fragmentClusters.size(); ++iFrag) {
-    const o2::tpc::ClusterNative& cl = fragmentClusters[iFrag];
-    RowFragment frag;
-    frag.cl = cl;
-    frag.isShared = fragmentIsShared[iFrag];
-    frag.pad = std::clamp(static_cast<unsigned int>(cl.getPad() + 0.5f), static_cast<unsigned int>(0), Mapper::PADSPERROW[region][Mapper::getLocalRowFromGlobalRow(rowIndex)] - 1); // the left side of the pad is defined at e.g. 3.5 and the right side at 4.5
-    frag.occupancy = getOccupancy(cl.getTime());
-    frag.threshold = getCalib().getZeroSupressionThreshold(sectorIndex, rowIndex, frag.pad);
-    frag.gain = getCalib().getGain(sectorIndex, rowIndex, frag.pad);
-    frag.gainResidual = getCalib().getResidualGain(sectorIndex, rowIndex, frag.pad);
-    frag.padWeight = getCalib().getPadWeight(sectorIndex, rowIndex, frag.pad);
-
-    row.fragments.emplace_back(std::move(frag));
+  // per-fragment quantities: threshold/gain/gainResidual/occupancy depend on the individual cluster's own pad
+  row.firstFragment = static_cast<int>(mTrackData.fragments.size());
+  row.nFragments = group.n;
+  for (int i = group.first; i < group.first + group.n; ++i) {
+    const int iCl = mTrackData.clusterOrder[i];
+    const auto& input = mTrackData.inputClusters[iCl];
+    auto& frag = mTrackData.fragments.emplace_back(getFragment(*input.cl, sectorIndex, rowIndex, input.isShared));
+    if (!overlaps.empty()) {
+      frag.overlap = overlaps[iCl];
+    }
+    mTrackData.clusterIndices.emplace_back(iCl);
   }
+  const auto fragments = mTrackData.getFragments(row);
 
   // dEdxSettings::sameRowClusterMethod==1's merged sample
-  if (mergeable && fragmentClusters.size() > 1) {
-    row.mergedFragment.cl = buildMergedClusterSum(fragmentClusters);
-    row.mergedFragment.pad = std::clamp(static_cast<unsigned int>(row.mergedFragment.cl.getPad() + 0.5f), static_cast<unsigned int>(0), Mapper::PADSPERROW[region][Mapper::getLocalRowFromGlobalRow(rowIndex)] - 1);
-    row.mergedFragment.occupancy = getOccupancy(row.mergedFragment.cl.getTime());
-    row.mergedFragment.threshold = getCalib().getZeroSupressionThreshold(sectorIndex, rowIndex, row.mergedFragment.pad);
-    row.mergedFragment.gain = getCalib().getGain(sectorIndex, rowIndex, row.mergedFragment.pad);
-    row.mergedFragment.gainResidual = getCalib().getResidualGain(sectorIndex, rowIndex, row.mergedFragment.pad);
-    row.mergedFragment.padWeight = getCalib().getPadWeight(sectorIndex, rowIndex, row.mergedFragment.pad);
-    row.mergedFragment.isShared = row.fragments[0].isShared; // preserves the historical "first fragment's isShared" choice for a merged sample
-  }
-
-  // occupancy sample(s) for this row's average occupancy contribution
-  std::array<std::vector<unsigned int>, 4>::size_type occStackIdx;
-  if (stack == GEMstack::IROCgem) {
-    occStackIdx = 0;
-  } else if (stack == GEMstack::OROC1gem) {
-    occStackIdx = 1;
-  } else if (stack == GEMstack::OROC2gem) {
-    occStackIdx = 2;
-  } else {
-    occStackIdx = 3;
-  }
-  if (mergeable && fragmentClusters.size() > 1) {
-    occupancyROC[occStackIdx].emplace_back(row.mergedFragment.occupancy);
-  } else {
-    for (const auto& frag : row.fragments) {
-      occupancyROC[occStackIdx].emplace_back(frag.occupancy);
-    }
+  if (row.mergeable) {
+    row.mergedFragment = static_cast<int>(mTrackData.merged.size());
+    auto& merged = mTrackData.merged.emplace_back(getFragment(buildMergedClusterSum(fragments), sectorIndex, rowIndex, fragments[0].isShared)); // preserves the historical "first fragment's isShared" choice for a merged sample
+    merged.overlap = pickDominantFragment(fragments).overlap;                                                                                   // an approximation
   }
 
   // get the x position of the track: the corrected cluster x (charge-weighted for several clusters in the row
-  float xPosition = Mapper::instance().getPadCentre(PadPos(rowIndex, 0)).X();
+  float sumX = 0.f;
+  float sumQ = 0.f;
   if (mPropagateToClusterX) {
-    float sumX = 0.f, sumQ = 0.f;
-    for (const auto& cl : fragmentClusters) {
+    for (const auto& frag : fragments) {
+      const auto& cl = frag.cl;
       float x, y, z;
       mTPCCorrMap->Transform(sectorIndex, rowIndex, cl.getPad(), cl.getTime(), x, y, z, track.getTime0());
       sumX += x * cl.getQtot();
       sumQ += cl.getQtot();
     }
-    if (sumQ > 0.f) {
-      xPosition = sumX / sumQ;
-    }
   }
+  const float xPosition = sumQ > 0.f ? sumX / sumQ : Mapper::instance().getPadCentre(PadPos(rowIndex, 0)).X();
   bool check = true;
   if (mUseRefit || mPropagateTrack || !mPropagateParams) {
     // mUseRefit: the track was refit once in gatherRowClusterData() and is only propagated from row to row here, if that refit failed, the propagation starts from the track's original state
@@ -563,13 +505,13 @@ void CalculatedEdx::gatherRowClusterDataForRow(o2::tpc::TrackTPC& track, const s
     check = propagateTrackToX(track, xPosition, sectorIndex);
   } else {
     // propagate the params of the track instead of full propagation; same rollback rationale as mPropagateTrack above
-    const o2::track::TrackParCov trackBackup = track;
+    const o2::track::TrackPar trackBackup = track;
     check = track.rotateParam(o2::math_utils::detail::sector2Angle<float>(sectorIndex));
     if (check) {
       check = track.propagateParamTo(xPosition, mFieldNominalGPUBz);
     }
     if (!check) {
-      static_cast<o2::track::TrackParCov&>(track) = trackBackup;
+      static_cast<o2::track::TrackPar&>(track) = trackBackup;
     }
   }
 
@@ -583,17 +525,21 @@ void CalculatedEdx::gatherRowClusterDataForRow(o2::tpc::TrackTPC& track, const s
   }
 
   // snapshot of the track state after refit/propagation to this row; reused by calculatedEdxFromRowData() for every settings entry
-  row.trackSnapshot = track;
+  row.trackParam = track;
+  if (mDebug) {
+    mTrackData.trackParams.emplace_back(track);
+  }
 
   // number of rows skipped between this row and the previous entry in rowOrder
-  row.sameSectorAsPrevRow = (sectorIndexOld == sectorIndex);
-  row.missingClusters = (rowIndexOld == 255) ? 0 : (std::abs(static_cast<int>(rowIndex) - static_cast<int>(rowIndexOld)) - 1);
+  const int rowIndexOld = prevRow ? prevRow->rowIndex : rowIndex;
+  const int sectorIndexOld = prevRow ? prevRow->sectorIndex : sectorIndex;
+  row.sameSectorAsPrevRow = prevRow && sectorIndexOld == sectorIndex;
+  row.missingClusters = !prevRow ? 0 : (std::abs(static_cast<int>(rowIndex) - static_cast<int>(rowIndexOld)) - 1);
 
   // veto the gap as a subthreshold candidate if any of its missing row(s) would land on a dead channel or off the padrow edge
   row.missingClusterGapDeadOrEdge = false;
   if (row.missingClusters > 0 && row.missingClusters <= mMaxMissingCl) {
     const o2::gpu::GPUTPCGeometry gpuGeom;
-    const RowClusterData& prevRow = rowData.back();
     // bracket the gap by its lower/upper real row, independent of the rowOrder direction
     const int rowLo = std::min<int>(rowIndex, rowIndexOld);
     const int rowHi = std::max<int>(rowIndex, rowIndexOld);
@@ -602,7 +548,7 @@ void CalculatedEdx::gatherRowClusterDataForRow(o2::tpc::TrackTPC& track, const s
       ++row.missingClustersStack[static_cast<int>(CRU(Sector(sectorIndex), Mapper::REGION[missingRow]).gemStack())];
     }
     // rotate the previous cluster into this row's sector frame
-    const float yPrevOwn = gpuGeom.LinearPad2Y(sectorIndexOld, rowIndexOld, prevRow.fragments[0].cl.getPad());
+    const float yPrevOwn = gpuGeom.LinearPad2Y(sectorIndexOld, rowIndexOld, mTrackData.fragments[prevRow->firstFragment].cl.getPad());
     float yPrev = yPrevOwn;
     if (sectorIndexOld != sectorIndex) {
       if ((sectorIndexOld < Sector::MAXSECTOR / 2) != (sectorIndex < Sector::MAXSECTOR / 2)) {
@@ -611,7 +557,7 @@ void CalculatedEdx::gatherRowClusterDataForRow(o2::tpc::TrackTPC& track, const s
       const float dAlpha = o2::math_utils::detail::sector2Angle<float>(sectorIndexOld) - o2::math_utils::detail::sector2Angle<float>(sectorIndex);
       yPrev = gpuGeom.Row2X(rowIndexOld) * std::sin(dAlpha) + yPrevOwn * std::cos(dAlpha);
     }
-    const float yCur = gpuGeom.LinearPad2Y(sectorIndex, rowIndex, row.fragments[0].cl.getPad());
+    const float yCur = gpuGeom.LinearPad2Y(sectorIndex, rowIndex, fragments[0].cl.getPad());
     const float yLo = (rowLo == static_cast<int>(rowIndexOld)) ? yPrev : yCur;
     const float yHi = (rowHi == static_cast<int>(rowIndexOld)) ? yPrev : yCur;
     for (int k = 1; k <= row.missingClusters && !row.missingClusterGapDeadOrEdge; ++k) {
@@ -631,77 +577,10 @@ void CalculatedEdx::gatherRowClusterDataForRow(o2::tpc::TrackTPC& track, const s
     }
   }
 
-  rowData.emplace_back(std::move(row));
+  mTrackData.rows.emplace_back(row);
 }
 
-void CalculatedEdx::gatherRowClusterData(o2::tpc::TrackTPC& track, const std::vector<o2::tpc::ClusterNative>& clusters, const ClInfoVec& clusterInfos, std::vector<RowClusterData>& rowData, AverageOccupancy& averageOcc, std::span<const ClusterOverlap> overlaps)
-{
-  rowData.clear();
-  averageOcc = AverageOccupancy{};
-  if (mDebug) {
-    ++mDebugTrackIndex;
-  }
-
-  const bool refitFailed = refitTrack(track, clusters, clusterInfos);
-
-  // handle same (sector, row) clusters
-  std::vector<std::pair<unsigned char, unsigned char>> rowOrder;
-  std::map<std::pair<unsigned char, unsigned char>, std::vector<int>> clustersByRow;
-  std::set<std::pair<unsigned char, unsigned char>> mergeableRows;
-
-  handleSameRowClusters(clusters, clusterInfos, rowOrder, clustersByRow, mergeableRows);
-
-  rowData.reserve(rowOrder.size());
-
-  // per-region occupancy, for the average occupancy output
-  std::array<std::vector<unsigned int>, 4> occupancyROC;
-
-  // for tracking missing clusters
-  unsigned char rowIndexOld = 255;
-  unsigned char sectorIndexOld = 255;
-
-  // loop over the clusters in the rowOrder; the refit/propagation to a row is done exactly once here regardless of how many raw clusters the row has
-  for (const auto& rowKey : rowOrder) {
-    const auto& clusterIndices = clustersByRow.at(rowKey);
-    const unsigned char rowIndex = rowKey.second;
-    const unsigned char sectorIndex = rowKey.first;
-
-    std::vector<o2::tpc::ClusterNative> fragmentClusters;
-    std::vector<bool> fragmentIsShared;
-    fragmentClusters.reserve(clusterIndices.size());
-    fragmentIsShared.reserve(clusterIndices.size());
-    for (const int clusterIdx : clusterIndices) {
-      fragmentClusters.emplace_back(clusters[clusterIdx]);
-      // isShared cannot be looked up from mTPCRefitterShMap for externally supplied clusters, so it is taken from the info directly
-      fragmentIsShared.emplace_back(clusterInfos[clusterIdx].isShared);
-    }
-
-    const bool mergeable = mergeableRows.count(rowKey) > 0;
-    gatherRowClusterDataForRow(track, fragmentClusters, fragmentIsShared, sectorIndex, rowIndex, mergeable, rowIndexOld, sectorIndexOld, occupancyROC, rowData, refitFailed);
-    rowData.back().inputClusterIndices = clusterIndices; // positions in the externally supplied clusters vector grouped into this row
-    setOverlaps(rowData.back(), overlaps);
-    rowIndexOld = rowIndex;
-    sectorIndexOld = sectorIndex;
-  }
-
-  // calculate average cl occupancy for the track per TPC region; skip clusters where getOccupancy() had no data (sentinel -1)
-  double* const averageOccROC[4] = {&averageOcc.IROC, &averageOcc.OROC1, &averageOcc.OROC2, &averageOcc.OROC3};
-  for (int roc = 0; roc < 4; roc++) {
-    unsigned int sumOcc = 0;
-    size_t nValidOcc = 0;
-    for (const unsigned int occ : occupancyROC[roc]) {
-      if (occ != static_cast<unsigned int>(-1)) {
-        sumOcc += occ;
-        ++nValidOcc;
-      }
-    }
-    if (nValidOcc > 0) {
-      *averageOccROC[roc] = static_cast<double>(sumOcc) / nValidOcc;
-    }
-  }
-}
-
-void CalculatedEdx::calculatedEdxFromRowData(const std::vector<RowClusterData>& rowData, const dEdxSettings& settings, size_t settingsIndex, float trackTime0, const o2::tpc::TrackTPC& trackOrig, const AverageOccupancy& averageOcc, dEdxInfo& output, const MCCompLabel* mcLabel, bool hasOverlaps)
+void CalculatedEdx::calculatedEdxFromRowData(const dEdxSettings& settings, size_t settingsIndex, float trackTime0, const o2::tpc::TrackTPC& trackOrig, const AverageOccupancy& averageOcc, dEdxInfo& output, const MCCompLabel* mcLabel, bool hasOverlaps)
 {
   // NHits and NHitsSubthreshold values per region
   int nClsROC[4] = {0, 0, 0, 0};
@@ -712,13 +591,14 @@ void CalculatedEdx::calculatedEdxFromRowData(const std::vector<RowClusterData>& 
     LOGP(warning, "Unrecognized sameRowClusterMethod {} (expected 0, 1, or 2); treating same-row cluster groups as method 0 (do not merge)", settings.sameRowClusterMethod);
   }
 
+  const auto& rowData = mTrackData.rows;
+
   // corrected qTot and qMax values per region
-  const int nType = 5;
-  std::array<std::vector<float>, nType> chargeTotROC;
-  std::array<std::vector<float>, nType> chargeMaxROC;
-  for (int i = 0; i < nType; ++i) {
-    chargeTotROC[i].reserve(Mapper::PADROWS);
-    chargeMaxROC[i].reserve(Mapper::PADROWS);
+  auto& chargeTotROC = mTrackData.chargeTotROC;
+  auto& chargeMaxROC = mTrackData.chargeMaxROC;
+  for (int i = 0; i < 5; ++i) {
+    chargeTotROC[i].clear();
+    chargeMaxROC[i].clear();
   }
 
   // clusters for the weighted truncated mean
@@ -729,7 +609,10 @@ void CalculatedEdx::calculatedEdxFromRowData(const std::vector<RowClusterData>& 
   }
   const bool useOverlaps = hasOverlaps && (settings.correctionMask & CorrectionFlags::Overlaps) == CorrectionFlags::Overlaps;
   const bool useWeights = usePadWeights || useOverlaps;
-  std::array<std::vector<WeightedSample>, 4> weightedSamples;
+  auto& weightedSamples = mTrackData.weightedSamples;
+  for (auto& samples : weightedSamples) {
+    samples.clear();
+  }
 
   // per-region (IROC, OROC1, OROC2, OROC3) running minimum charge among accepted clusters, used as the virtual charge for that region's subthreshold clusters below
   float minChargeTotROC[4] = {kNoValidCharge, kNoValidCharge, kNoValidCharge, kNoValidCharge};
@@ -749,29 +632,23 @@ void CalculatedEdx::calculatedEdxFromRowData(const std::vector<RowClusterData>& 
   for (size_t iRowData = 0; iRowData < rowData.size(); ++iRowData) {
     const auto& row = rowData[iRowData];
 
-    // one effective sample per row for this settings entry, per dEdxSettings::sameRowClusterMethod; pointers into
-    // row.fragments/row.mergedFragment (both owned by rowData, alive for the whole calculatedEdxFromRowData() call)
-    std::vector<const RowFragment*> samples;
-
-    const bool doMerge = row.mergeable && row.fragments.size() > 1 && sameRowClusterMethod != 0;
-    if (!doMerge) {
-      samples.reserve(row.fragments.size());
-      for (const auto& frag : row.fragments) {
-        samples.push_back(&frag);
-      }
-    } else if (sameRowClusterMethod == 2) {
-      samples.push_back(&pickDominantFragment(row.fragments));
-    } else { // sameRowClusterMethod == 1: use the sum-merged sample gatherRowClusterDataForRow() already computed once for this row
-      samples.push_back(&row.mergedFragment);
+    // one effective sample per row for this settings entry, per dEdxSettings::sameRowClusterMethod
+    const auto fragments = mTrackData.getFragments(row);
+    std::span<const RowFragment> samples = fragments;
+    if (row.mergeable && sameRowClusterMethod == 2) {
+      samples = {&pickDominantFragment(fragments), 1};
+    } else if (row.mergeable && sameRowClusterMethod == 1) { // the sum-merged sample gatherRow() already computed once for this row
+      samples = {&mTrackData.merged[row.mergedFragment], 1};
     }
 
     // ExcludeSamePadRowCl: true whenever the row-group HAD >1 raw fragment, regardless of whether this settings entry actually merged them
-    const bool isCombined = row.fragments.size() > 1;
+    const bool isCombined = fragments.size() > 1;
 
     // missing clusters before this row: filled as in the reconstruction (GPUTPCGMTrackParam) only within a sector, and only if a cluster of this row is accepted
     bool fillGap = (row.missingClusters > 0) && (row.missingClusters <= mMaxMissingCl) && !row.missingClusterGapDeadOrEdge && (static_cast<int>(iRowData) >= edgeRowCut) && row.sameSectorAsPrevRow;
 
-    for (const auto& sample : samples) {
+    for (const auto& entry : samples) {
+      const auto* sample = &entry;
       if (mDebug) {
         occupancyVector.emplace_back(sample->occupancy);
       }
@@ -822,7 +699,7 @@ void CalculatedEdx::calculatedEdxFromRowData(const std::vector<RowClusterData>& 
 
       // get effective length
       if ((settings.correctionMask & CorrectionFlags::TopologySimple) == CorrectionFlags::TopologySimple) {
-        effectiveLength = getTrackTopologyCorrection(row.trackSnapshot, row.region);
+        effectiveLength = getTrackTopologyCorrection(row.trackParam, row.region);
         chargeTot /= effectiveLength;
         chargeMax /= effectiveLength;
       };
@@ -841,16 +718,20 @@ void CalculatedEdx::calculatedEdxFromRowData(const std::vector<RowClusterData>& 
 
       // topology correction
       if ((settings.correctionMask & CorrectionFlags::TopologyPol) == CorrectionFlags::TopologyPol) {
-        effectiveLengthTot = getTrackTopologyCorrectionPol(row.trackSnapshot, sample->cl, row.region, topoChargeTot, ChargeType::Tot, sample->threshold);
-        effectiveLengthMax = getTrackTopologyCorrectionPol(row.trackSnapshot, sample->cl, row.region, topoChargeMax, ChargeType::Max, sample->threshold);
+        effectiveLengthTot = getTrackTopologyCorrectionPol(row.trackParam, sample->cl, row.region, topoChargeTot, ChargeType::Tot, sample->threshold);
         chargeTot /= effectiveLengthTot;
-        chargeMax /= effectiveLengthMax;
+        if (settings.calculateMax) {
+          effectiveLengthMax = getTrackTopologyCorrectionPol(row.trackParam, sample->cl, row.region, topoChargeMax, ChargeType::Max, sample->threshold);
+          chargeMax /= effectiveLengthMax;
+        }
       };
 
       // residual dE/dx correction on tgl and sector plane
       if ((settings.correctionMask & CorrectionFlags::dEdxResidual) == CorrectionFlags::dEdxResidual) {
-        corrTot = getCalib().getResidualCorrection(row.stackID, ChargeType::Tot, row.trackSnapshot.getTgl(), row.trackSnapshot.getSnp());
-        corrMax = getCalib().getResidualCorrection(row.stackID, ChargeType::Max, row.trackSnapshot.getTgl(), row.trackSnapshot.getSnp());
+        corrTot = getCalib().getResidualCorrection(row.stackID, ChargeType::Tot, row.trackParam.getTgl(), row.trackParam.getSnp());
+        if (settings.calculateMax) {
+          corrMax = getCalib().getResidualCorrection(row.stackID, ChargeType::Max, row.trackParam.getTgl(), row.trackParam.getSnp());
+        }
         if (corrTot > 0) {
           chargeTot /= corrTot;
         };
@@ -889,7 +770,9 @@ void CalculatedEdx::calculatedEdxFromRowData(const std::vector<RowClusterData>& 
         const float globalY = g2D.y();
 
         // slice to the base parametrization (X, alpha, params, covariance) instead of the full TrackTPC, since only the parametrization changes cluster-to-cluster after refit/propagation
-        const o2::track::TrackParCov trackParam = row.trackSnapshot;
+        const o2::track::TrackParCov trackParam = mTrackData.trackParams[iRowData];
+        const auto firstIndex = mTrackData.clusterIndices.begin() + row.firstFragment;
+        const std::vector<int> inputClusterIndices(firstIndex, firstIndex + row.nFragments); // so that external tooling can map a row back to its input cluster(s)
 
         (*debugStreamer) << "dEdxDebugCl"
                          << "trackIndex=" << mDebugTrackIndex
@@ -923,7 +806,7 @@ void CalculatedEdx::calculatedEdxFromRowData(const std::vector<RowClusterData>& 
                          << "overlapTracks=" << sample->overlap.tracks
                          << "overlapFree=" << sample->overlap.free
                          << "overlapWeight=" << sample->overlap.weight
-                         << "inputClusterIndices=" << row.inputClusterIndices
+                         << "inputClusterIndices=" << inputClusterIndices
                          << "\n";
       };
 
@@ -1014,18 +897,21 @@ void CalculatedEdx::calculatedEdxFromRowData(const std::vector<RowClusterData>& 
   auto chargeTotVector = mDebug ? chargeTotROC[4] : std::vector<float>();
   auto chargeMaxVector = mDebug ? chargeMaxROC[4] : std::vector<float>();
 
-  // calculate dEdx
-  output.dEdxTotIROC = getTruncMean(chargeTotROC[0], settings.low, settings.high);
-  output.dEdxTotOROC1 = getTruncMean(chargeTotROC[1], settings.low, settings.high);
-  output.dEdxTotOROC2 = getTruncMean(chargeTotROC[2], settings.low, settings.high);
-  output.dEdxTotOROC3 = getTruncMean(chargeTotROC[3], settings.low, settings.high);
-  output.dEdxTotTPC = getTruncMean(chargeTotROC[4], settings.low, settings.high);
-
-  output.dEdxMaxIROC = getTruncMean(chargeMaxROC[0], settings.low, settings.high);
-  output.dEdxMaxOROC1 = getTruncMean(chargeMaxROC[1], settings.low, settings.high);
-  output.dEdxMaxOROC2 = getTruncMean(chargeMaxROC[2], settings.low, settings.high);
-  output.dEdxMaxOROC3 = getTruncMean(chargeMaxROC[3], settings.low, settings.high);
-  output.dEdxMaxTPC = getTruncMean(chargeMaxROC[4], settings.low, settings.high);
+  // calculate dEdx, without the means which are replaced by the weighted ones
+  if (!useWeights) {
+    output.dEdxTotIROC = getTruncMean(chargeTotROC[0], settings.low, settings.high);
+    output.dEdxTotOROC1 = getTruncMean(chargeTotROC[1], settings.low, settings.high);
+    output.dEdxTotOROC2 = getTruncMean(chargeTotROC[2], settings.low, settings.high);
+    output.dEdxTotOROC3 = getTruncMean(chargeTotROC[3], settings.low, settings.high);
+    output.dEdxTotTPC = getTruncMean(chargeTotROC[4], settings.low, settings.high);
+  }
+  if (settings.calculateMax && !usePadWeights) {
+    output.dEdxMaxIROC = getTruncMean(chargeMaxROC[0], settings.low, settings.high);
+    output.dEdxMaxOROC1 = getTruncMean(chargeMaxROC[1], settings.low, settings.high);
+    output.dEdxMaxOROC2 = getTruncMean(chargeMaxROC[2], settings.low, settings.high);
+    output.dEdxMaxOROC3 = getTruncMean(chargeMaxROC[3], settings.low, settings.high);
+    output.dEdxMaxTPC = getTruncMean(chargeMaxROC[4], settings.low, settings.high);
+  }
 
   if (useWeights) {
     const bool fillSubThreshold = (settings.clusterMask & ClusterFlags::ExcludeSubthresholdCl) == ClusterFlags::None && settings.subthresholdMethod <= 1;
@@ -1071,14 +957,13 @@ void CalculatedEdx::calculatedEdxMultipleSettings(o2::tpc::TrackTPC& track, std:
   const float trackTime0 = track.getTime0(); // unaffected by refit/propagation, so it is the same for every row and every settings entry
 
   // gather the per-row cluster/track data once, performing the refit/propagation to each cluster row exactly once; this also fills averageOcc, which does not depend on the dEdx settings and is therefore shared by every settings entry
-  std::vector<RowClusterData> rowData;
   const bool hasOverlaps = checkOverlaps(settingsList, overlaps.size(), track.getNClusterReferences());
-  gatherRowClusterData(track, rowData, averageOcc, hasOverlaps ? overlaps : std::span<const ClusterOverlap>{});
+  gatherRowClusterData(track, averageOcc, hasOverlaps ? overlaps : std::span<const ClusterOverlap>{});
 
   // evaluate each settings entry against the shared row data
   outputs.resize(settingsList.size());
   for (size_t i = 0; i < settingsList.size(); ++i) {
-    calculatedEdxFromRowData(rowData, settingsList[i], i, trackTime0, trackOrig, averageOcc, outputs[i], mcLabel, hasOverlaps);
+    calculatedEdxFromRowData(settingsList[i], i, trackTime0, trackOrig, averageOcc, outputs[i], mcLabel, hasOverlaps);
   }
 }
 
@@ -1102,11 +987,10 @@ void CalculatedEdx::calculatedEdx(o2::tpc::TrackTPC& track, const std::vector<o2
   }
   const float trackTime0 = track.getTime0();
 
-  std::vector<RowClusterData> rowData;
   checkOverlaps({settings}, 0, clusters.size());
-  gatherRowClusterData(track, clusters, clusterInfos, rowData, averageOcc);
+  gatherRowClusterData(track, clusters, clusterInfos, averageOcc);
 
-  calculatedEdxFromRowData(rowData, settings, 0, trackTime0, trackOrig, averageOcc, output);
+  calculatedEdxFromRowData(settings, 0, trackTime0, trackOrig, averageOcc, output);
 }
 
 void CalculatedEdx::calculatedEdxMultipleSettings(o2::tpc::TrackTPC& track, const std::vector<o2::tpc::ClusterNative>& clusters, const ClInfoVec& clusterInfos, std::vector<dEdxInfo>& outputs, AverageOccupancy& averageOcc, const std::vector<dEdxSettings>& settingsList, const MCCompLabel* mcLabel, std::span<const ClusterOverlap> overlaps)
@@ -1123,14 +1007,13 @@ void CalculatedEdx::calculatedEdxMultipleSettings(o2::tpc::TrackTPC& track, cons
   const float trackTime0 = track.getTime0(); // unaffected by refit/propagation, so it is the same for every row and every settings entry
 
   // gather the per-row cluster/track data once, performing the refit/propagation to each cluster row exactly once; this also fills averageOcc, which does not depend on the dEdx settings and is therefore shared by every settings entry
-  std::vector<RowClusterData> rowData;
   const bool hasOverlaps = checkOverlaps(settingsList, overlaps.size(), clusters.size());
-  gatherRowClusterData(track, clusters, clusterInfos, rowData, averageOcc, hasOverlaps ? overlaps : std::span<const ClusterOverlap>{});
+  gatherRowClusterData(track, clusters, clusterInfos, averageOcc, hasOverlaps ? overlaps : std::span<const ClusterOverlap>{});
 
   // evaluate each settings entry against the shared row data
   outputs.resize(settingsList.size());
   for (size_t i = 0; i < settingsList.size(); ++i) {
-    calculatedEdxFromRowData(rowData, settingsList[i], i, trackTime0, trackOrig, averageOcc, outputs[i], mcLabel, hasOverlaps);
+    calculatedEdxFromRowData(settingsList[i], i, trackTime0, trackOrig, averageOcc, outputs[i], mcLabel, hasOverlaps);
   }
 }
 
@@ -1154,11 +1037,10 @@ void CalculatedEdx::calculatedEdx(o2::tpc::TrackTPC& track, dEdxInfo& output, Av
   }
   const float trackTime0 = track.getTime0();
 
-  std::vector<RowClusterData> rowData;
   checkOverlaps({settings}, 0, track.getNClusterReferences());
-  gatherRowClusterData(track, rowData, averageOcc);
+  gatherRowClusterData(track, averageOcc);
 
-  calculatedEdxFromRowData(rowData, settings, 0, trackTime0, trackOrig, averageOcc, output);
+  calculatedEdxFromRowData(settings, 0, trackTime0, trackOrig, averageOcc, output);
 }
 
 float CalculatedEdx::getTruncMean(std::vector<float>& charge, float low, float high) const
@@ -1215,34 +1097,37 @@ float CalculatedEdx::getWeightedTruncMean(std::vector<WeightedCharge>& charges, 
   return mean / (sumHigh - sumLow);
 }
 
-void CalculatedEdx::calculateWeightedMeans(const std::array<std::vector<WeightedSample>, 4>& samples, const int nSubThreshold[4], const dEdxSettings& settings, const bool usePadWeights, const bool useOverlaps, dEdxInfo& output) const
+void CalculatedEdx::calculateWeightedMeans(const std::array<std::vector<WeightedSample>, 4>& samples, const int nSubThreshold[4], const dEdxSettings& settings, const bool usePadWeights, const bool useOverlaps, dEdxInfo& output)
 {
-  std::array<std::vector<WeightedCharge>, 5> charges; // per GEM stack and all
+  auto& charges = mTrackData.weightedCharges; // per GEM stack and all
   // the rows below threshold get the smallest charge and the mean weight of the clusters in their GEM stack
-  auto fill = [&](auto&& getCharge, const float maxSubThresholdCharge, const float weightSubThreshold) {
-    charges[4].clear();
+  auto fill = [&](auto&& getCharge, const float maxSubThresholdCharge, const float weightSubThreshold, const bool perStack) {
+    auto& all = charges[4];
+    all.clear();
     for (int roc = 0; roc < 4; ++roc) {
-      charges[roc].clear();
+      const size_t first = all.size();
       float minCharge = kNoValidCharge;
       float sumWeight = 0.f;
       for (const auto& sample : samples[roc]) {
-        charges[roc].emplace_back(getCharge(sample));
-        if (charges[roc].back().weight > 0.f) { // not the charge of an excluded GEM stack
-          minCharge = std::min(minCharge, charges[roc].back().charge);
+        const auto& entry = all.emplace_back(getCharge(sample));
+        if (entry.weight > 0.f) { // not the charge of an excluded GEM stack
+          minCharge = std::min(minCharge, entry.charge);
         }
-        sumWeight += charges[roc].back().weight;
+        sumWeight += entry.weight;
       }
       if (!samples[roc].empty()) {
         minCharge = std::min(minCharge, maxSubThresholdCharge);
         const WeightedCharge subThreshold{settings.subthresholdMethod == 1 ? 0.5f * minCharge : minCharge, weightSubThreshold * sumWeight / samples[roc].size()};
-        charges[roc].insert(charges[roc].end(), nSubThreshold[roc], subThreshold);
+        all.insert(all.end(), nSubThreshold[roc], subThreshold);
       }
-      charges[4].insert(charges[4].end(), charges[roc].begin(), charges[roc].end());
+      if (perStack) {
+        charges[roc].assign(all.begin() + first, all.end());
+      }
     }
   };
 
-  if (usePadWeights) {
-    fill([](const WeightedSample& sample) { return WeightedCharge{sample.chargeMax, sample.padWeight}; }, settings.maxSubthresholdChargeMax, 1.f);
+  if (usePadWeights && settings.calculateMax) {
+    fill([](const WeightedSample& sample) { return WeightedCharge{sample.chargeMax, sample.padWeight}; }, settings.maxSubthresholdChargeMax, 1.f, true);
     output.dEdxMaxIROC = getWeightedTruncMean(charges[0], settings.low, settings.high);
     output.dEdxMaxOROC1 = getWeightedTruncMean(charges[1], settings.low, settings.high);
     output.dEdxMaxOROC2 = getWeightedTruncMean(charges[2], settings.low, settings.high);
@@ -1251,7 +1136,8 @@ void CalculatedEdx::calculateWeightedMeans(const std::array<std::vector<Weighted
   }
 
   if (!useOverlaps) {
-    fill([](const WeightedSample& sample) { return WeightedCharge{sample.chargeTot, sample.padWeight}; }, settings.maxSubthresholdChargeTot, 1.f);
+    fill([](const WeightedSample& sample) { return WeightedCharge{sample.chargeTot, sample.padWeight}; }, settings.maxSubthresholdChargeTot, 1.f, true);
+    output.dEdxTotTPC = getWeightedTruncMean(charges[4], settings.low, settings.high);
   } else {
     // the charge of the clusters without track is relative to the corrected mean charge of the track, so the correction is iterated
     const auto& param = dEdxOverlapParam::Instance();
@@ -1259,26 +1145,15 @@ void CalculatedEdx::calculateWeightedMeans(const std::array<std::vector<Weighted
     for (int iteration = 0; iteration <= param.iterations; ++iteration) {
       fill([&param, usePadWeights, mean, iteration](const WeightedSample& sample) {
         const float corr = iteration > 0 ? 1.f + sample.overlap.getExtraCharge(sample.chargeTot, mean, param) : 1.f;
-        return WeightedCharge{sample.chargeTot / corr, (usePadWeights ? sample.padWeight : 1.f) * sample.overlap.weight / (corr * corr)}; }, settings.maxSubthresholdChargeTot, param.weightSubThreshold);
+        return WeightedCharge{sample.chargeTot / corr, (usePadWeights ? sample.padWeight : 1.f) * sample.overlap.weight / (corr * corr)}; }, settings.maxSubthresholdChargeTot, param.weightSubThreshold, iteration == param.iterations);
       mean = getWeightedTruncMean(charges[4], settings.low, settings.high);
     }
+    output.dEdxTotTPC = mean;
   }
   output.dEdxTotIROC = getWeightedTruncMean(charges[0], settings.low, settings.high);
   output.dEdxTotOROC1 = getWeightedTruncMean(charges[1], settings.low, settings.high);
   output.dEdxTotOROC2 = getWeightedTruncMean(charges[2], settings.low, settings.high);
   output.dEdxTotOROC3 = getWeightedTruncMean(charges[3], settings.low, settings.high);
-  output.dEdxTotTPC = getWeightedTruncMean(charges[4], settings.low, settings.high);
-}
-
-void CalculatedEdx::setOverlaps(RowClusterData& row, std::span<const ClusterOverlap> overlaps)
-{
-  if (overlaps.empty()) {
-    return;
-  }
-  for (size_t i = 0; i < row.fragments.size(); ++i) {
-    row.fragments[i].overlap = overlaps[row.inputClusterIndices[i]];
-  }
-  row.mergedFragment.overlap = pickDominantFragment(row.fragments).overlap;
 }
 
 bool CalculatedEdx::checkOverlaps(const std::vector<dEdxSettings>& settingsList, const size_t nOverlaps, const size_t nClusters)
@@ -1307,7 +1182,7 @@ void CalculatedEdx::setPadWeights(const std::unordered_map<std::string, o2::tpc:
   mHasPadWeights = true;
 }
 
-float CalculatedEdx::getTrackTopologyCorrection(const o2::tpc::TrackTPC& track, const unsigned int region) const
+float CalculatedEdx::getTrackTopologyCorrection(const o2::track::TrackPar& track, const unsigned int region) const
 {
   const float padLength = Mapper::instance().getPadRegionInfo(region).getPadHeight();
   const float snp = track.getSnp();
@@ -1319,7 +1194,7 @@ float CalculatedEdx::getTrackTopologyCorrection(const o2::tpc::TrackTPC& track, 
   return effectiveLength;
 }
 
-float CalculatedEdx::getTrackTopologyCorrectionPol(const o2::tpc::TrackTPC& track, const o2::tpc::ClusterNative& cl, const unsigned int region, const float charge, ChargeType chargeType, const float threshold) const
+float CalculatedEdx::getTrackTopologyCorrectionPol(const o2::track::TrackPar& track, const o2::tpc::ClusterNative& cl, const unsigned int region, const float charge, ChargeType chargeType, const float threshold) const
 {
   const float snp = std::abs(track.getSnp());
   const float tgl = track.getTgl();

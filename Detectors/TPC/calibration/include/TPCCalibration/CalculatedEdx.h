@@ -34,8 +34,6 @@
 #include "SimulationDataFormat/MCCompLabel.h"
 #include <array>
 #include <vector>
-#include <map>
-#include <set>
 #include <span>
 #include <unordered_map>
 #include <string>
@@ -123,6 +121,7 @@ struct dEdxSettings {
   float low = 2.f / 128.f;                                                                       ///< lower cluster cut
   float high = 77.f / 128.f;                                                                     ///< higher cluster cut
   std::string debugRootFile = "dEdxDebug.root";                                                  ///< debug streamer output file used if mDebug is set
+  bool calculateMax = true;                                                                      ///< calculate the dE/dx from qMax; if not, it is 0 in the output and the calculation is faster
 };
 
 /// \brief per-cluster info needed by the calculatedEdx()/calculatedEdxMultipleSettings() overloads that take clusters directly instead of extracting them from the track via mClusterReferences/mClusterIndex
@@ -266,15 +265,6 @@ class CalculatedEdx
   /// \param minChargeMax per-region running minimum qMax among the accepted clusters of that region
   void fillMissingClusters(int missingClusters[4], const float minChargeTot[4], const float minChargeMax[4], int method, std::array<std::vector<float>, 5>& chargeTotROC, std::array<std::vector<float>, 5>& chargeMaxROC);
 
-  /// \param rowOrder (sector, row) keys in the order they are first encountered while scanning the track's native cluster references (0..nClusterReferences-1), i.e. the track's true physical row-traversal order
-  /// \param mergeableRows (sector, row) keys of groups with >1 cluster that pass the setSameRowMaxPadDiff()/setSameRowMaxTimeDiff() proximity gate, i.e. are eligible for dEdxSettings::sameRowClusterMethod to merge them; a group missing from here (be it size 1, or size >1 but far apart -- looper legs) is always emitted as one sample per raw cluster, regardless of sameRowClusterMethod
-  void handleSameRowClusters(o2::tpc::TrackTPC& track, std::vector<std::pair<unsigned char, unsigned char>>& rowOrder, std::map<std::pair<unsigned char, unsigned char>, std::vector<int>>& clustersByRow, std::set<std::pair<unsigned char, unsigned char>>& mergeableRows, std::map<int, std::tuple<unsigned char, unsigned char, unsigned int>>& clusterReferencesByIndex);
-
-  /// same as handleSameRowClusters() above, but groups externally supplied clusters instead of the track's clusters accessed via mClusterReferences/mClusterIndex
-  /// \param rowOrder (sector, row) keys in the order they are first encountered while scanning clusters (0..clusters.size()-1), i.e. the order they were supplied in
-  /// \param mergeableRows (sector, row) keys of groups with >1 cluster that pass the setSameRowMaxPadDiff()/setSameRowMaxTimeDiff() proximity gate, i.e. are eligible for dEdxSettings::sameRowClusterMethod to merge them; a group missing from here (be it size 1, or size >1 but far apart -- looper legs) is always emitted as one sample per raw cluster, regardless of sameRowClusterMethod
-  void handleSameRowClusters(const std::vector<o2::tpc::ClusterNative>& clusters, const ClInfoVec& clusterInfos, std::vector<std::pair<unsigned char, unsigned char>>& rowOrder, std::map<std::pair<unsigned char, unsigned char>, std::vector<int>>& clustersByRow, std::set<std::pair<unsigned char, unsigned char>>& mergeableRows);
-
   /// get the truncated mean for the input track with the truncation range, charge type, region and corrections
   /// the cluster charge is normalized by effective length*gain, you can turn off the normalization by setting all corrections to false
   /// \param track input track
@@ -320,7 +310,7 @@ class CalculatedEdx
   /// \param track input track
   /// \param region pad region
   /// \return returns simple analytical topology correction
-  float getTrackTopologyCorrection(const o2::tpc::TrackTPC& track, const unsigned int region) const;
+  float getTrackTopologyCorrection(const o2::track::TrackPar& track, const unsigned int region) const;
 
   /// get effective track length using topology correction from polynomials
   /// \param track input track
@@ -331,7 +321,7 @@ class CalculatedEdx
   /// \param chargeType total or maximum
   /// \param threshold zero supression threshold
   /// \return returns topology correction from polynomials
-  float getTrackTopologyCorrectionPol(const o2::tpc::TrackTPC& track, const o2::tpc::ClusterNative& cl, const unsigned int region, const float charge, ChargeType chargeType, const float threshold) const;
+  float getTrackTopologyCorrectionPol(const o2::track::TrackPar& track, const o2::tpc::ClusterNative& cl, const unsigned int region, const float charge, ChargeType chargeType, const float threshold) const;
 
   /// \return returns space-charge dedx correctin
   auto& getSCCorrection() { return mSCdEdxCorrection; }
@@ -442,14 +432,15 @@ class CalculatedEdx
   };
 
   /// dEdxSettings::sameRowClusterMethod == 2: the fragment with the largest qTot in a mergeable group
-  static const RowFragment& pickDominantFragment(const std::vector<RowFragment>& fragments);
+  static const RowFragment& pickDominantFragment(std::span<const RowFragment> fragments);
 
   /// \brief per (sector,row) cluster/track data gathered once per track by gatherRowClusterData(), independent of the dEdx settings reused by calculatedEdxFromRowData() for each entry in a settingsList so the track refit/propagation done in gatherRowClusterData() is not repeated per setting
   struct RowClusterData {
-    std::vector<RowFragment> fragments; ///< usually size 1; >1 for a same (sector,row) group. calculatedEdxFromRowData() reduces this to 1..N effective samples per dEdxSettings::sameRowClusterMethod
-    bool mergeable;                     ///< true if fragments.size()>1 and they pass the setSameRowMaxPadDiff()/setSameRowMaxTimeDiff() proximity gate; meaningless (never read) when fragments.size()<=1
-    RowFragment mergedFragment{};       ///< dEdxSettings::sameRowClusterMethod==1's synthesized sum-merged sample (charge-weighted pad/time, summed qTot, max qMax) and its own threshold/gain/gainResidual/occupancy lookups; computed once here (like the per-fragment quantities above) instead of once per settings entry. Only valid when mergeable && fragments.size()>1
-    o2::tpc::TrackTPC trackSnapshot;    ///< track state after refit/propagation to this row; identical for every fragment since it only depends on the row's X, not on which cluster
+    int firstFragment;              ///< index of the first fragment in TrackData::fragments
+    int nFragments;                 ///< usually 1; >1 for a same (sector,row) group. calculatedEdxFromRowData() reduces this to 1..N effective samples per dEdxSettings::sameRowClusterMethod
+    bool mergeable;                 ///< true if there are several fragments and they pass the setSameRowMaxPadDiff()/setSameRowMaxTimeDiff() proximity gate
+    int mergedFragment;             ///< index in TrackData::merged of dEdxSettings::sameRowClusterMethod==1's synthesized sum-merged sample (charge-weighted pad/time, summed qTot, max qMax) with its own threshold/gain/gainResidual/occupancy lookups. Only valid when mergeable
+    o2::track::TrackPar trackParam; ///< track parameters after refit/propagation to this row; identical for every fragment since they only depend on the row's X, not on which cluster
     unsigned char sectorIndex;
     unsigned char rowIndex;
     unsigned int region;
@@ -462,38 +453,79 @@ class CalculatedEdx
     std::array<int, 4> missingClustersStack{}; ///< missingClusters per GEM stack of the skipped rows
     bool sameSectorAsPrevRow;                  ///< true if this row's sector equals the previous entry in rowData's sector
     bool missingClusterGapDeadOrEdge;          ///< true if any of the missingClusters skipped row(s) would land on a dead channel or off the padrow edge, or the gap crosses the central electrode
-    std::vector<int> inputClusterIndices;      ///< indices of the input clusters merged into this row: positions in the caller-supplied clusters vector (externally-supplied-cluster overload) or the track's cluster-reference list (reference overload). Streamed to "dEdxDebugCl" so external tooling can map a row back to its input cluster(s)
   };
 
-  /// gather, for every (sector, row) of the track's row-traversal order, performing the refit/propagation to each cluster row exactly once
+  /// \brief cluster of the track
+  struct InputCluster {
+    const o2::tpc::ClusterNative* cl;
+    unsigned char sectorIndex;
+    unsigned char rowIndex;
+    bool isShared;
+  };
+
+  /// \brief clusters of the track in the same (sector, row)
+  struct RowGroup {
+    unsigned char sectorIndex;
+    unsigned char rowIndex;
+    bool mergeable; ///< more than one cluster and they pass the setSameRowMaxPadDiff()/setSameRowMaxTimeDiff() proximity gate, i.e. are eligible for dEdxSettings::sameRowClusterMethod to merge them; a group of clusters which are far apart (looper legs) is always emitted as one sample per raw cluster
+    int first;      ///< first entry in TrackData::clusterOrder
+    int n;
+  };
+
+  /// \brief data of the current track. One object is used for all tracks, so the memory is allocated only once
+  struct TrackData {
+    // clusters grouped by row
+    std::vector<InputCluster> inputClusters; ///< clusters of the track
+    std::vector<RowGroup> rowGroups;         ///< in the order in which the rows are first encountered, i.e. the track's true physical row-traversal order
+    std::vector<int> clusterOrder;           ///< indices of the clusters, ordered by group
+    std::vector<int> groupOfCluster;         ///< group of every cluster
+    std::vector<short> groupOfRow;           ///< group of every (sector, row), -1 between two tracks
+
+    // rows with the track and the calibration
+    std::vector<RowClusterData> rows;                ///< in the order of the track
+    std::vector<RowFragment> fragments;              ///< clusters of all rows
+    std::vector<int> clusterIndices;                 ///< per fragment: index of the input cluster, i.e. position in the caller-supplied clusters vector or in the track's cluster-reference list
+    std::vector<RowFragment> merged;                 ///< sums of the clusters of a row
+    std::vector<o2::track::TrackParCov> trackParams; ///< per row, with the covariance matrix, only for the debug output
+
+    // charges per GEM stack, for one entry of the settings
+    std::array<std::vector<float>, 5> chargeTotROC;             ///< corrected qTot, last: of all stacks
+    std::array<std::vector<float>, 5> chargeMaxROC;             ///< same for qMax
+    std::array<std::vector<WeightedSample>, 4> weightedSamples; ///< clusters for the weighted truncated mean
+    std::array<std::vector<WeightedCharge>, 5> weightedCharges; ///< entries of the weighted truncated mean, last: of all stacks
+
+    void clearRows()
+    {
+      rows.clear();
+      fragments.clear();
+      clusterIndices.clear();
+      merged.clear();
+      trackParams.clear();
+    }
+    std::span<const RowFragment> getFragments(const RowClusterData& row) const { return {fragments.data() + row.firstFragment, static_cast<size_t>(row.nFragments)}; }
+  };
+
+  /// fill the rows of mTrackData for every (sector, row) of the track's row-traversal order, performing the refit/propagation to each cluster row exactly once
   /// \param track input track, mutated in place by refit/propagation
-  /// \param rowData output per-row data
   /// \param averageOcc output average cluster occupancy of the track, per TPC region
   /// \param overlaps one entry per cluster reference, or empty
-  void gatherRowClusterData(o2::tpc::TrackTPC& track, std::vector<RowClusterData>& rowData, AverageOccupancy& averageOcc, std::span<const ClusterOverlap> overlaps = {});
+  void gatherRowClusterData(o2::tpc::TrackTPC& track, AverageOccupancy& averageOcc, std::span<const ClusterOverlap> overlaps = {});
 
   /// same as gatherRowClusterData() above, but sources clusters from externally supplied clusters/clusterInfos instead of the track's own cluster references
-  /// \param track input track, mutated in place by refit/propagation
   /// \param clusters clusters of the track, one entry per entry in clusterInfos
   /// \param clusterInfos per-cluster (sectorIndex, rowIndex, isShared), one entry per entry in clusters
-  /// \param rowData output per-row data
-  /// \param averageOcc output average cluster occupancy of the track, per TPC region
-  void gatherRowClusterData(o2::tpc::TrackTPC& track, const std::vector<o2::tpc::ClusterNative>& clusters, const ClInfoVec& clusterInfos, std::vector<RowClusterData>& rowData, AverageOccupancy& averageOcc, std::span<const ClusterOverlap> overlaps = {});
+  void gatherRowClusterData(o2::tpc::TrackTPC& track, const std::vector<o2::tpc::ClusterNative>& clusters, const ClInfoVec& clusterInfos, AverageOccupancy& averageOcc, std::span<const ClusterOverlap> overlaps = {});
 
-  /// per-row processing shared by both gatherRowClusterData() overloads, once the row's raw cluster fragments/sector/row are known regardless of where they came from:
-  /// refits/propagates the track to this row exactly once (shared by every fragment, since it only depends on the row's X), looks up each fragment's threshold/gain/occupancy/dead-channel status, checks the missing-cluster gap, and appends the resulting group entry to rowData
-  /// \param track input track, mutated in place by refit/propagation
-  /// \param fragmentClusters raw native cluster(s) grouped into this (sector,row); usually size 1
-  /// \param fragmentIsShared per-fragment isShared, one entry per fragmentClusters
-  /// \param sectorIndex sector of this row
-  /// \param rowIndex TPC row index
-  /// \param mergeable true if fragmentClusters.size()>1 and they pass the pad/time proximity gate (see setSameRowMaxPadDiff()/setSameRowMaxTimeDiff()); ignored when fragmentClusters.size()<=1
-  /// \param rowIndexOld rowIndex of the previous entry appended to rowData (255 if this is the first row)
-  /// \param sectorIndexOld sectorIndex of the previous entry appended to rowData (255 if this is the first row)
-  /// \param occupancyROC per-region occupancy accumulator, updated in place
-  /// \param rowData output per-row data; the new row is appended, and rowData.back() (if non-empty) is read as the previous row for the missing-cluster-gap check
+  /// common part of both gatherRowClusterData(), with the clusters in mTrackData.inputClusters
   /// \param refitFailed setRefit() mode only: true if the single per-track refit in refitTrack() failed, in which case the rows are propagated from the track's original state
-  void gatherRowClusterDataForRow(o2::tpc::TrackTPC& track, const std::vector<o2::tpc::ClusterNative>& fragmentClusters, const std::vector<bool>& fragmentIsShared, unsigned char sectorIndex, unsigned char rowIndex, bool mergeable, unsigned char rowIndexOld, unsigned char sectorIndexOld, std::array<std::vector<unsigned int>, 4>& occupancyROC, std::vector<RowClusterData>& rowData, bool refitFailed);
+  void gatherRows(o2::tpc::TrackTPC& track, bool refitFailed, AverageOccupancy& averageOcc, std::span<const ClusterOverlap> overlaps);
+
+  /// group the input clusters in mTrackData by (sector, row)
+  void groupClustersByRow();
+
+  /// refits/propagates the track to a row exactly once (shared by every fragment, since it only depends on the row's X), looks up each fragment's threshold/gain/occupancy/dead-channel status, checks the missing-cluster gap to the previous row, and appends the row to mTrackData
+  /// \param group clusters of the row
+  void gatherRow(o2::tpc::TrackTPC& track, const RowGroup& group, bool refitFailed, std::span<const ClusterOverlap> overlaps);
 
   /// setRefit() mode only: refit the whole track once, outward, so that it ends at the outermost cluster; the track is then propagated row by row in gatherRowClusterDataForRow()
   /// \param track input track, mutated in place by the refit; left unchanged if the refit fails
@@ -504,6 +536,9 @@ class CalculatedEdx
   /// \return true if the refit failed
   bool refitTrack(o2::tpc::TrackTPC& track, const std::vector<o2::tpc::ClusterNative>& clusters, const ClInfoVec& clusterInfos);
 
+  /// \return cluster with the values of its pad in the calibration maps
+  RowFragment getFragment(const o2::tpc::ClusterNative& cl, unsigned char sectorIndex, unsigned char rowIndex, bool isShared) const;
+
   /// geometrically propagate track (rotating into the row's sector frame first) to xPosition
   /// \return true if any of the three attempts succeeded (track left at xPosition); false if all failed (track left unchanged, at its state on entry)
   bool propagateTrackToX(o2::track::TrackParCov& track, float xPosition, unsigned char sectorIndex) const;
@@ -511,8 +546,7 @@ class CalculatedEdx
   /// re-flatten mTPCCorrMapFull into mTPCCorrMap/mTPCCorrMapBuffer
   void rebuildTPCCorrMapPOD();
 
-  /// compute the dEdx output for one dEdx settings entry from the row data previously gathered by gatherRowClusterData()
-  /// \param rowData per row data gathered by gatherRowClusterData() for the track being processed
+  /// compute the dEdx output for one dEdx settings entry from the rows in mTrackData, previously filled by gatherRowClusterData()
   /// \param settings dEdx settings to apply
   /// \param settingsIndex index of settings within its settingsList
   /// \param trackTime0 track.getTime0() of the track being processed, captured before refit/propagation (unaffected by it)
@@ -521,18 +555,15 @@ class CalculatedEdx
   /// \param output output dEdxInfo
   /// \param hasOverlaps true if the overlaps of the clusters were given for this track
   /// \param mcLabel if non-null and mDebug is set, written to the "dEdxDebugTrack" row as the "mcLabel" branch
-  void calculatedEdxFromRowData(const std::vector<RowClusterData>& rowData, const dEdxSettings& settings, size_t settingsIndex, float trackTime0, const o2::tpc::TrackTPC& trackOrig, const AverageOccupancy& averageOcc, dEdxInfo& output, const MCCompLabel* mcLabel = nullptr, bool hasOverlaps = false);
+  void calculatedEdxFromRowData(const dEdxSettings& settings, size_t settingsIndex, float trackTime0, const o2::tpc::TrackTPC& trackOrig, const AverageOccupancy& averageOcc, dEdxInfo& output, const MCCompLabel* mcLabel = nullptr, bool hasOverlaps = false);
 
   /// weighted truncated means per GEM stack and of all clusters: of qTot with the weights of the pads and corrected for the overlaps with other tracks, as set in the settings, of qMax with the weights of the pads only
   /// \param samples accepted clusters per GEM stack
   /// \param nSubThreshold number of rows below threshold per GEM stack
-  void calculateWeightedMeans(const std::array<std::vector<WeightedSample>, 4>& samples, const int nSubThreshold[4], const dEdxSettings& settings, bool usePadWeights, bool useOverlaps, dEdxInfo& output) const;
+  void calculateWeightedMeans(const std::array<std::vector<WeightedSample>, 4>& samples, const int nSubThreshold[4], const dEdxSettings& settings, bool usePadWeights, bool useOverlaps, dEdxInfo& output);
 
   /// truncated mean, the truncation cuts at the given fractions of the sum of the weights and an entry at the edge counts with the part of its weight which is inside (as GPUdEdx)
   static float getWeightedTruncMean(std::vector<WeightedCharge>& charges, float low, float high);
-
-  /// copy the overlaps of the clusters of a row to its fragments. The sum of the clusters (dEdxSettings::sameRowClusterMethod = 1) gets the one of the largest cluster, an approximation
-  static void setOverlaps(RowClusterData& row, std::span<const ClusterOverlap> overlaps);
 
   /// \return true if there is one entry per cluster; prints an error if a setting needs the overlaps and they are missing
   bool checkOverlaps(const std::vector<dEdxSettings>& settingsList, size_t nOverlaps, size_t nClusters);
@@ -583,6 +614,8 @@ class CalculatedEdx
   long mNRefitFallback{0};                                                                      ///< number of rows of tracks where setRefit()'s RefitTrackAsGPU() failed but propagating the original track recovered the row, since the last resetDebugCounters()
   long mNRowsProcessed{0};                                                                      ///< number of rows gathered by gatherRowClusterData() since the last resetDebugCounters()
   std::vector<long> mNSubThresholdFilledPerSettings;                                            ///< number of row gaps filled as subthreshold clusters, per dEdxSettings list index, since the last resetDebugCounters()
+
+  TrackData mTrackData; //!< data of the current track
 
   CorrectdEdxDistortions mSCdEdxCorrection; ///< for space-charge correction of dE/dx
 

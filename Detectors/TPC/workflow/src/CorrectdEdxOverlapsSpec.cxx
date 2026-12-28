@@ -73,6 +73,7 @@ class CorrectdEdxOverlapsDevice : public Task
     }
 
     mSettings.clusterMask = ClusterFlags::ExcludeEdgeCl; // the correction needs the split clusters
+    mSettings.calculateMax = false;                      // the one of the tracker stays
     mSettings.correctionMask = mSettings.correctionMask | CorrectionFlags::Overlaps;
     if (mConfig.usePadWeights) {
       mSettings.correctionMask = mSettings.correctionMask | CorrectionFlags::PadWeights;
