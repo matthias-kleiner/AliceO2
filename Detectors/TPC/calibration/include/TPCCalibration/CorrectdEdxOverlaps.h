@@ -15,6 +15,7 @@
 #ifndef ALICEO2_TPC_CORRECTDEDXOVERLAPS_H
 #define ALICEO2_TPC_CORRECTDEDXOVERLAPS_H
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cmath>
@@ -48,8 +49,8 @@ struct ClusterOverlap {
 /// \brief expected charge of the other tracks and of the clusters without track in every cluster of every track of a timeframe
 ///
 /// The position of a track in a pad row is interpolated between its neighbouring clusters in pad and time as measured, so neither the time of the track nor the distortions matter. The expected charge of
-/// a track in a cluster is its dE/dx times its path length, times the part of its pulse in the 5 x 5 window of the cluster finder, shared between the peaks as the cluster finder does it.
-/// Particles which are reconstructed as two tracks are found first, otherwise a track is corrected for its own charge.
+/// a track in a cluster is its dE/dx times its path length, times the part of its pulse in the 5 x 5 window of the cluster finder, shared between the peaks about as the cluster finder does it (from the positions of the clusters, the digits are not known).
+/// Particles which are reconstructed as two tracks are found first, none of the two is corrected for the other one, which would be its own charge.
 ///
 /// How to use, once per timeframe after the reconstruction of all tracks:
 /// CorrectdEdxOverlaps overlaps;
@@ -66,16 +67,16 @@ class CorrectdEdxOverlaps
   /// set the calibrated drift velocity; without it the nominal one of ParameterGas is used
   void setTPCVDrift(const VDriftCorrFact& v) { mVDrift = v.getVDrift(); }
 
-  /// calculate the overlaps of all clusters of all tracks, with the constants of dEdxOverlapParam
+  /// calculate the overlaps of all clusters of all tracks, with the constants of dEdxOverlapParam. Uses its own threads, only one call at a time per object
   void process(const ClusterNativeAccess& clusters, std::span<const TrackTPC> tracks, std::span<const TPCClRefElem> clusterReferences);
 
-  /// \return overlaps of the clusters of a track, in the order of its cluster references
+  /// \return overlaps of the clusters of a track, in the order of its cluster references, valid until the next call of process()
   std::span<const ClusterOverlap> getOverlaps(const size_t track) const { return {mOverlaps.data() + mFirstOverlap[track], mFirstOverlap[track + 1] - mFirstOverlap[track]}; }
 
-  /// \return number of pairs of tracks which are the same particle (a pair is counted once per track which lost clusters)
+  /// \return number of pairs of tracks which are the same particle
   size_t getNSameParticle() const { return mSameParticle.size(); }
 
-  /// \return largest memory of the last timeframe [bytes]: result and temporary buffers of all threads
+  /// \return memory after the last timeframe [bytes]: result and buffers of all threads, without the short-lived lists of pairs
   size_t getMemory() const { return mMemory; }
 
  private:
@@ -89,6 +90,7 @@ class CorrectdEdxOverlaps
     uint32_t track;
     int32_t cluster;  ///< index of the cluster in the row, -1: the track has no cluster in this row
     uint32_t overlap; ///< index in mOverlaps
+    bool isFurther;   ///< further cluster of the track in the same row (split cluster), the charge of the track is expected only once
   };
 
   struct Hit {
@@ -140,7 +142,10 @@ class CorrectdEdxOverlaps
   /// keep the pairs with many of these rows
   void selectSameParticle(std::vector<Buffers>& buffers);
 
-  /// \return true if the other track is the same particle
+  /// key of a pair of tracks, the same for both orders
+  static uint64_t getPair(const uint32_t a, const uint32_t b) { return static_cast<uint64_t>(std::min(a, b)) << 32 | std::max(a, b); }
+
+  /// \return true if the two tracks are the same particle
   bool isSameParticle(uint32_t track, uint32_t other) const;
 
   void calculateRow(int sector, int row, Buffers& buffers);
@@ -154,7 +159,7 @@ class CorrectdEdxOverlaps
   std::span<const TPCClRefElem> mClusterReferences{};
   std::vector<TrackInfo> mTrackInfo{};
   std::array<std::vector<uint32_t>, constants::MAXSECTOR> mTracksOfSector{};
-  std::vector<uint64_t> mSameParticle{};   ///< sorted, track << 32 | other track
+  std::vector<uint64_t> mSameParticle{};   ///< pairs of tracks (getPair), sorted
   std::vector<uint8_t> mHasSameParticle{}; ///< per track
   std::vector<uint32_t> mFirstOverlap{};   ///< per track
   std::vector<ClusterOverlap> mOverlaps{};

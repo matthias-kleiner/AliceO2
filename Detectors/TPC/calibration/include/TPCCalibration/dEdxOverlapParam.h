@@ -42,10 +42,10 @@ struct dEdxOverlapParam : public o2::conf::ConfigurableParamHelper<dEdxOverlapPa
   // search for the neighbours
   int maxGap = 4;         ///< largest distance of two clusters of a track with an interpolation between them [rows]
   float windowPad = 5.f;  ///< largest distance of a neighbour to the cluster [pads]
-  float windowTime = 6.f; ///< same in time [time bins]
+  float windowTime = 6.f; ///< largest distance of a neighbour to the track in time [time bins]
   float maxdEdx = 1000.f; ///< larger dE/dx of a neighbour are cut
 
-  // two tracks are the same particle if one has no cluster next to the other one in more than minRowsSame rows and in more than minFractionSame of the clusters. In MC 92 % of these pairs are the same particle
+  // two tracks are the same particle if one has no cluster next to the other one in more than minRowsSame rows and in more than minFractionSame of the clusters of the other one. In MC 92 % of these pairs are the same particle
   int minRowsSame = 6;
   float minFractionSame = 0.3f;
   float maxDistancePadSame = 1.f;   ///< largest distance to the cluster of the other track in such a row [pads]

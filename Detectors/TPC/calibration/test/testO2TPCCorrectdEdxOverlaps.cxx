@@ -10,7 +10,7 @@
 // or submit itself to any jurisdiction.
 
 /// \file testO2TPCCorrectdEdxOverlaps.cxx
-/// \brief Straight tracks in one sector: a track alone, with a cluster without track next to it, with a swallowed track, and a particle reconstructed as two tracks
+/// \brief Straight tracks in one sector: a track alone, with a cluster without track next to it, with a swallowed track, with a split cluster, which turns around, and a particle reconstructed as two tracks
 
 #define BOOST_TEST_MODULE Test TPC CorrectdEdxOverlaps
 #define BOOST_TEST_MAIN
@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <vector>
 #include "DataFormatsTPC/ClusterNative.h"
 #include "DataFormatsTPC/TrackTPC.h"
@@ -205,12 +206,88 @@ BOOST_AUTO_TEST_CASE(ParticleAsTwoTracks)
   event.addTrack(1.f, 1000.f, [](int row) { return row % 2 == 0; });
   event.addTrack(1.f, 1000.f, [](int row) { return row % 2 == 1; });
   event.build();
-  BOOST_CHECK_EQUAL(event.overlaps.getNSameParticle(), 2);
+  BOOST_CHECK_EQUAL(event.overlaps.getNSameParticle(), 1);
   for (int track = 0; track < 2; ++track) {
     for (const auto& overlap : event.overlaps.getOverlaps(track)) {
       BOOST_CHECK_EQUAL(overlap.tracks, 0.f);
     }
   }
+}
+
+BOOST_AUTO_TEST_CASE(ShortTrackOnCompleteTrack)
+{
+  Event event;
+  event.addTrack(1.f, 1000.f, always);
+  event.addTrack(1.1f, 1000.f, [](int row) { return row >= 20 && row < 40 && row % 2 == 0; }); // a part of the same particle: it lost no clusters to the complete track
+  event.build();
+  BOOST_CHECK_EQUAL(event.overlaps.getNSameParticle(), 1);
+  for (int track = 0; track < 2; ++track) {
+    for (const auto& overlap : event.overlaps.getOverlaps(track)) {
+      BOOST_CHECK_EQUAL(overlap.tracks, 0.f);
+    }
+  }
+}
+
+BOOST_AUTO_TEST_CASE(SplitClusterOfNeighbour)
+{
+  constexpr int Row = 30;
+  constexpr float Distance = 0.7f; // [cm]
+  auto getCharge = [](const bool isSplit) {
+    Event event;
+    event.addTrack(1.f, 1000.f, always);
+    for (int row = Event::NRows - 1; row >= 0; --row) {
+      event.points.push_back({1, row, Event::getPad(row, 1.f + Distance), 1000.f});
+      if (row == Row && isSplit) {
+        event.points.push_back({1, row, Event::getPad(row, 1.f + Distance), 1000.25f}); // the same pad and time bin: the sharing of the charge does not change
+      }
+    }
+    event.nTracks = 2;
+    event.build();
+    return event.overlaps.getOverlaps(0)[Event::NRows - 1 - Row].tracks;
+  };
+  const float charge = getCharge(false);
+  BOOST_CHECK_GT(charge, 0.f);
+  BOOST_CHECK_EQUAL(getCharge(true), charge);
+}
+
+BOOST_AUTO_TEST_CASE(RowsCountOnceForSameParticle)
+{
+  const auto& param = dEdxOverlapParam::Instance();
+  Event event;
+  event.addTrack(1.f, 1000.f, [](int row) { return row >= 20 && row < 40; });
+  for (int row = 39; row >= 20; --row) { // a crossing track without cluster in the rows 24, 26, ..., where the first track has two clusters
+    if (row % 2 == 1 || row >= 24 + 2 * param.minRowsSame || row < 24) {
+      event.points.push_back({1, row, Event::getPad(row, 1.f), 1000.f});
+    }
+  }
+  event.nTracks = 2;
+  std::vector<Event::Point> points;
+  for (const auto& point : event.points) {
+    points.push_back(point);
+    if (point.track == 0 && point.row >= 24 && point.row < 24 + 2 * param.minRowsSame && point.row % 2 == 0) {
+      points.push_back({0, point.row, point.pad, point.time + 0.25f});
+    }
+  }
+  event.points = points;
+  event.build();
+  BOOST_CHECK_EQUAL(event.overlaps.getNSameParticle(), 0); // minRowsSame rows, one more is needed
+}
+
+BOOST_AUTO_TEST_CASE(TurningTrack)
+{
+  Event event;
+  for (const int row : {32, 31, 30, 31, 32}) {
+    event.points.push_back({0, row, Event::getPad(row, 1.f), 1000.f});
+  }
+  event.nTracks = 1;
+  event.addTrack(1.7f, 1000.f, always);
+  event.build();
+  for (int track = 0; track < 2; ++track) {
+    for (const auto& overlap : event.overlaps.getOverlaps(track)) {
+      BOOST_CHECK(std::isfinite(overlap.tracks) && std::isfinite(overlap.free) && std::isfinite(overlap.weight));
+    }
+  }
+  BOOST_CHECK_EQUAL(event.overlaps.getOverlaps(0)[2].weight, 1.f);
 }
 
 } // namespace o2::tpc

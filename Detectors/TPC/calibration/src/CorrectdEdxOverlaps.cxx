@@ -199,8 +199,9 @@ void CorrectdEdxOverlaps::fillPoints(const int sector, Buffers& buffers)
       const bool hasAfter = after < nHits && hits[after].sector == sector && std::abs(hits[after].row - hit.row) <= param.maxGap;
       const float x = Geo::Row2X(hit.row);
       const uint32_t overlap = mFirstOverlap[iTrack] + k;
-      RowPoint point{toPad(hit.row, hit.y), hit.time, 0.f, iTrack, hit.index, overlap};
-      if (hasBefore && hasAfter) {
+      const bool isFurther = k > 0 && hits[k - 1].row == hit.row && hits[k - 1].sector == sector;
+      RowPoint point{toPad(hit.row, hit.y), hit.time, 0.f, iTrack, hit.index, overlap, isFurther};
+      if (hasBefore && hasAfter && hits[before].row != hits[after].row) { // same row: the track turns around here, no interpolation
         const float xBefore = Geo::Row2X(hits[before].row);
         const float xAfter = Geo::Row2X(hits[after].row);
         const float fraction = (x - xBefore) / (xAfter - xBefore);
@@ -222,7 +223,7 @@ void CorrectdEdxOverlaps::fillPoints(const int sector, Buffers& buffers)
         const int direction = hits[after].row > hit.row ? 1 : -1;
         for (int row = hit.row + direction; row != hits[after].row; row += direction) {
           const float fraction = (Geo::Row2X(row) - x) / (xAfter - x);
-          buffers.points[row].push_back({toPad(row, hit.y + fraction * (hits[after].y - hit.y)), hit.time + fraction * (hits[after].time - hit.time), tanPhi, iTrack, -1, 0});
+          buffers.points[row].push_back({toPad(row, hit.y + fraction * (hits[after].y - hit.y)), hit.time + fraction * (hits[after].time - hit.time), tanPhi, iTrack, -1, 0, false});
         }
       }
     }
@@ -239,7 +240,7 @@ void CorrectdEdxOverlaps::findPairs(const int sector, Buffers& buffers) const
     const auto& points = buffers.points[row];
     for (size_t i = 0; i < points.size(); ++i) {
       const auto& own = points[i];
-      if (own.cluster < 0) {
+      if (own.cluster < 0 || own.isFurther) { // every row counts once
         continue;
       }
       const auto& cluster = mClusters->clusters[sector][row][own.cluster];
@@ -280,16 +281,20 @@ void CorrectdEdxOverlaps::selectSameParticle(std::vector<Buffers>& buffers)
     const auto track = static_cast<uint32_t>(*first >> 32);
     const auto other = static_cast<uint32_t>(*first);
     if (nRows > param.minRowsSame && nRows > param.minFractionSame * mTracks[other].getNClusterReferences()) {
-      mSameParticle.emplace_back(*first);
+      mSameParticle.emplace_back(getPair(track, other));
       mHasSameParticle[track] = 1;
+      mHasSameParticle[other] = 1;
     }
     first = last;
   }
+  // the pair counts for both tracks: a short track on top of a complete one lost no clusters, so it is mostly found in one order only
+  std::sort(mSameParticle.begin(), mSameParticle.end());
+  mSameParticle.erase(std::unique(mSameParticle.begin(), mSameParticle.end()), mSameParticle.end());
 }
 
 bool CorrectdEdxOverlaps::isSameParticle(const uint32_t track, const uint32_t other) const
 {
-  return mHasSameParticle[track] && std::binary_search(mSameParticle.begin(), mSameParticle.end(), static_cast<uint64_t>(track) << 32 | other);
+  return mHasSameParticle[track] && std::binary_search(mSameParticle.begin(), mSameParticle.end(), getPair(track, other));
 }
 
 void CorrectdEdxOverlaps::calculateRow(const int sector, const int row, Buffers& buffers)
@@ -352,7 +357,7 @@ void CorrectdEdxOverlaps::calculateRow(const int sector, const int row, Buffers&
     nearTracks.clear();
     nearFree.clear();
     forNeighbours(points, i, param.windowTime, [&](const RowPoint& other) {
-      if (other.track != own.track && std::abs(other.pad - clusterPad) <= param.windowPad && !isSameParticle(own.track, other.track)) {
+      if (other.track != own.track && !other.isFurther && std::abs(other.pad - clusterPad) <= param.windowPad && !isSameParticle(own.track, other.track)) {
         nearTracks.emplace_back(&other);
       }
     });
