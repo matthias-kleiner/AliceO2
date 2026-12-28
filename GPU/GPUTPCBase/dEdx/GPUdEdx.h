@@ -35,7 +35,7 @@ class GPUdEdx
  public:
   // The driver must call clear(), fill clusters row by row outside-in, then run computedEdx() to get the result
   GPUd() void clear();
-  GPUd() void fillCluster(float qtot, float qmax, int32_t padRow, uint8_t sector, float trackSnp, float trackTgl, const GPUCalibObjectsConst& calib, float z, float pad, float relTime GPUCA_DEBUG_STREAMER_CHECK(, int32_t iTrk, uint8_t flags));
+  GPUd() void fillCluster(float qtot, float qmax, int32_t padRow, uint8_t sector, float trackSnp, float trackTgl, const GPUCalibObjectsConst& calib, float z, float pad, float relTime, bool usePadWeights GPUCA_DEBUG_STREAMER_CHECK(, int32_t iTrk, uint8_t flags));
   GPUd() void fillSubThreshold(int32_t padRow);
   GPUd() void computedEdx(GPUdEdxInfo& output, const GPUParam& param);
 
@@ -85,7 +85,7 @@ GPUdi() void GPUdEdx::checkSubThresh(int32_t roc)
   mLastROC = roc;
 }
 
-GPUdnii() void GPUdEdx::fillCluster(float qtot, float qmax, int32_t padRow, uint8_t sector, float trackSnp, float trackTgl, const GPUCalibObjectsConst& calib, float z, float pad, float relTime GPUCA_DEBUG_STREAMER_CHECK(, int32_t iTrk, uint8_t flags))
+GPUdnii() void GPUdEdx::fillCluster(float qtot, float qmax, int32_t padRow, uint8_t sector, float trackSnp, float trackTgl, const GPUCalibObjectsConst& calib, float z, float pad, float relTime, bool usePadWeights GPUCA_DEBUG_STREAMER_CHECK(, int32_t iTrk, uint8_t flags))
 {
   // container containing all the dE/dx corrections
   auto calibContainer = calib.dEdxCalibContainer;
@@ -141,14 +141,16 @@ GPUdnii() void GPUdEdx::fillCluster(float qtot, float qmax, int32_t padRow, uint
   qmax /= residualGainMapGain;
   qtot /= residualGainMapGain;
 
-  const float weight = calibContainer->getPadWeight(sector, padRow, padPos);
+  const float weight = usePadWeights ? calibContainer->getPadWeight(sector, padRow, padPos) : 1.f;
   mChargeTot[mCount] = {(GPUCA_PAR_DEDX_STORAGE_TYPE_A)qtot, (GPUCA_PAR_DEDX_STORAGE_TYPE_A)weight};
   mChargeMax[mCount++] = {(GPUCA_PAR_DEDX_STORAGE_TYPE_A)qmax, (GPUCA_PAR_DEDX_STORAGE_TYPE_A)weight};
   mWeightSum += weight;
   mWeightCount++;
   mNClsROC[roc]++;
-  mSubThreshMinTot = CAMath::Min(mSubThreshMinTot, qtot);
-  mSubThreshMinMax = CAMath::Min(mSubThreshMinMax, qmax);
+  if (weight > 0.f) { // the charge of an excluded GEM stack is not used for the rows below threshold either
+    mSubThreshMinTot = CAMath::Min(mSubThreshMinTot, qtot);
+    mSubThreshMinMax = CAMath::Min(mSubThreshMinMax, qmax);
+  }
 
   GPUCA_DEBUG_STREAMER_CHECK(if (o2::utils::DebugStreamer::checkStream(o2::utils::StreamFlags::streamdEdx)) {
     float padlx = geo.Row2X(padRow);

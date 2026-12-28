@@ -704,6 +704,10 @@ void CalculatedEdx::calculatedEdxFromRowData(const std::vector<RowClusterData>& 
 
   // clusters for the weighted truncated mean
   const bool usePadWeights = (settings.correctionMask & CorrectionFlags::PadWeights) == CorrectionFlags::PadWeights;
+  if (usePadWeights && !mHasPadWeights && !mWarnedMissingPadWeights) {
+    LOGP(error, "CalculatedEdx: CorrectionFlags::PadWeights without weights of the pads, all pads get the same weight: call setLoadPadWeights() before the calibration objects are loaded");
+    mWarnedMissingPadWeights = true;
+  }
   const bool useOverlaps = hasOverlaps && (settings.correctionMask & CorrectionFlags::Overlaps) == CorrectionFlags::Overlaps;
   const bool useWeights = usePadWeights || useOverlaps;
   std::array<std::vector<WeightedSample>, 4> weightedSamples;
@@ -1204,7 +1208,9 @@ void CalculatedEdx::calculateWeightedMeans(const std::array<std::vector<Weighted
       float sumWeight = 0.f;
       for (const auto& sample : samples[roc]) {
         charges[roc].emplace_back(getCharge(sample));
-        minCharge = std::min(minCharge, charges[roc].back().charge);
+        if (charges[roc].back().weight > 0.f) { // not the charge of an excluded GEM stack
+          minCharge = std::min(minCharge, charges[roc].back().charge);
+        }
         sumWeight += charges[roc].back().weight;
       }
       if (!samples[roc].empty()) {
@@ -1263,10 +1269,9 @@ bool CalculatedEdx::checkOverlaps(const std::vector<dEdxSettings>& settingsList,
   }
   const bool needed = std::any_of(settingsList.begin(), settingsList.end(), [](const dEdxSettings& settings) { return (settings.correctionMask & CorrectionFlags::Overlaps) == CorrectionFlags::Overlaps; });
   if (needed || nOverlaps > 0) {
-    static bool warned = false;
-    if (!warned) {
+    if (!mWarnedMissingOverlaps) {
       LOGP(error, "CalculatedEdx: {} overlaps given for a track with {} clusters, the charge is not corrected for overlapping tracks", nOverlaps, nClusters);
-      warned = true;
+      mWarnedMissingOverlaps = true;
     }
   }
   return false;
@@ -1278,7 +1283,9 @@ void CalculatedEdx::setPadWeights(const std::unordered_map<std::string, o2::tpc:
     return;
   }
   const auto sigmaMap = residualMaps.find("SigmaMap");
-  mCalibCont.setPadWeights(sigmaMap != residualMaps.end() ? &sigmaMap->second : nullptr, &residualMaps.at("GainMap"), mExcludedStacks);
+  const auto gainMap = residualMaps.find("GainMap");
+  mCalibCont.setPadWeights(sigmaMap != residualMaps.end() ? &sigmaMap->second : nullptr, gainMap != residualMaps.end() ? &gainMap->second : nullptr, mExcludedStacks);
+  mHasPadWeights = true;
 }
 
 float CalculatedEdx::getTrackTopologyCorrection(const o2::tpc::TrackTPC& track, const unsigned int region) const
@@ -1367,13 +1374,13 @@ void CalculatedEdx::loadCalibsFromCCDB(long runNumberOrTimeStamp, const bool isM
 
   // set the gain map
   o2::tpc::CalDet<float>* gainMap = cm.getForTimeStamp<o2::tpc::CalDet<float>>(o2::tpc::CDBTypeMap.at(o2::tpc::CDBType::CalPadGainFull), tRun);
-  const o2::tpc::CalDet<float> gainMapResidual = (*cm.getForTimeStamp<std::unordered_map<std::string, o2::tpc::CalDet<float>>>(o2::tpc::CDBTypeMap.at(o2::tpc::CDBType::CalPadGainResidual), tRun))["GainMap"];
+  const auto& gainMapResidual = *cm.getForTimeStamp<std::unordered_map<std::string, o2::tpc::CalDet<float>>>(o2::tpc::CDBTypeMap.at(o2::tpc::CDBType::CalPadGainResidual), tRun);
 
   const float minGain = 0;
   const float maxGain = 2;
   mCalibCont.setGainMap(*gainMap, minGain, maxGain);
-  mCalibCont.setGainMapResidual(gainMapResidual);
-  setPadWeights(*cm.getForTimeStamp<std::unordered_map<std::string, o2::tpc::CalDet<float>>>(o2::tpc::CDBTypeMap.at(o2::tpc::CDBType::CalPadGainResidual), tRun));
+  mCalibCont.setGainMapResidual(gainMapResidual.at("GainMap"));
+  setPadWeights(gainMapResidual);
 
   // set the residual dEdx correction
   o2::tpc::CalibdEdxCorrection* residualObj = isMC ? cm.getForTimeStamp<o2::tpc::CalibdEdxCorrection>(o2::tpc::CDBTypeMap.at(o2::tpc::CDBType::CalTimeGainMC), tRun) : cm.getForTimeStamp<o2::tpc::CalibdEdxCorrection>(o2::tpc::CDBTypeMap.at(o2::tpc::CDBType::CalTimeGain), tRun);

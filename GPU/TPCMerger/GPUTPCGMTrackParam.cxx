@@ -1011,14 +1011,14 @@ GPUd() void GPUTPCGMTrackParam::DodEdx(GPUdEdx& GPUrestrict() dEdx, GPUdEdx& GPU
           if (dEdxSubThresholdRow != 255) { // Must be called before fillCluster, which flushes pending sub-threshold rows with the min charge of their ROC when the ROC changes
             dEdx.fillSubThreshold(dEdxSubThresholdRow);
           }
-          dEdx.fillCluster(qtot, qmax, cluster.row, cluster.sector, mP[2], mP[3], calib, zz, pad, relTime GPUCA_DEBUG_STREAMER_CHECK(, iTrk, clusterState));
+          dEdx.fillCluster(qtot, qmax, cluster.row, cluster.sector, mP[2], mP[3], calib, zz, pad, relTime, GPUCA_GET_CONSTEXPR(param.rec.tpc, dEdxUsePadWeights) GPUCA_DEBUG_STREAMER_CHECK(, iTrk, clusterState));
         }
         if GPUCA_RTC_CONSTEXPR (GPUCA_GET_CONSTEXPR(param.rec.tpc, dEdxClusterRejectionFlagMask) != GPUCA_GET_CONSTEXPR(param.rec.tpc, dEdxClusterRejectionFlagMaskAlt)) {
           if (accAlt) {
             if (dEdxSubThresholdRow != 255) {
               dEdxAlt.fillSubThreshold(dEdxSubThresholdRow);
             }
-            dEdxAlt.fillCluster(qtot, qmax, cluster.row, cluster.sector, mP[2], mP[3], calib, zz, pad, relTime GPUCA_DEBUG_STREAMER_CHECK(, iTrk, clusterState));
+            dEdxAlt.fillCluster(qtot, qmax, cluster.row, cluster.sector, mP[2], mP[3], calib, zz, pad, relTime, GPUCA_GET_CONSTEXPR(param.rec.tpc, dEdxUsePadWeights) GPUCA_DEBUG_STREAMER_CHECK(, iTrk, clusterState));
           }
         }
       }

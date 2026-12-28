@@ -135,6 +135,7 @@ struct ClInfo {
 
 using ClInfoVec = std::vector<ClInfo>;
 
+/// \brief dE/dx of a track from its clusters, with selectable corrections. The object contains the calibration (more than 4 MB): create it on the heap, not as a local variable
 class CalculatedEdx
 {
  public:
@@ -520,11 +521,11 @@ class CalculatedEdx
   /// truncated mean, the truncation cuts at the given fractions of the sum of the weights and an entry at the edge counts with the part of its weight which is inside (as GPUdEdx)
   static float getWeightedTruncMean(std::vector<WeightedCharge>& charges, float low, float high);
 
-  /// copy the overlaps of the clusters of a row to its fragments
+  /// copy the overlaps of the clusters of a row to its fragments. The sum of the clusters (dEdxSettings::sameRowClusterMethod = 1) gets the one of the largest cluster, an approximation
   static void setOverlaps(RowClusterData& row, std::span<const ClusterOverlap> overlaps);
 
   /// \return true if there is one entry per cluster; prints an error if a setting needs the overlaps and they are missing
-  static bool checkOverlaps(const std::vector<dEdxSettings>& settingsList, size_t nOverlaps, size_t nClusters);
+  bool checkOverlaps(const std::vector<dEdxSettings>& settingsList, size_t nOverlaps, size_t nClusters);
 
   /// set the weights of the pads from the maps of TPC/Calib/PadGainResidual, if they were asked for with setLoadPadWeights()
   void setPadWeights(const std::unordered_map<std::string, o2::tpc::CalDet<float>>& residualMaps);
@@ -561,6 +562,9 @@ class CalculatedEdx
   std::unordered_map<std::string, std::unique_ptr<o2::utils::TreeStreamRedirector>> mStreamers; ///< debug streamers, keyed by output file name so each debugRootFile gets its own tree
   long mDebugTrackIndex{-1};                                                                    ///< running index of the track being processed, written to the debug trees so per-cluster rows can be grouped back into tracks
   bool mWarnedMissingRefit{false};                                                              ///< the missing refitter error was already printed
+  bool mWarnedMissingOverlaps{false};                                                           ///< the error for missing overlaps was already printed
+  bool mWarnedMissingPadWeights{false};                                                         ///< the error for missing weights of the pads was already printed
+  bool mHasPadWeights{false};                                                                   ///< the weights of the pads were set
   long mNPropagationFailed{0};                                                                  ///< number of rows where refit/propagation failed (and the fallback below, if applicable, also failed) since the last resetDebugCounters()
   long mNRefitFallback{0};                                                                      ///< number of rows of tracks where setRefit()'s RefitTrackAsGPU() failed but propagating the original track recovered the row, since the last resetDebugCounters()
   long mNRowsProcessed{0};                                                                      ///< number of rows gathered by gatherRowClusterData() since the last resetDebugCounters()

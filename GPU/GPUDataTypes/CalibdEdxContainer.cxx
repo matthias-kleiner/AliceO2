@@ -315,15 +315,18 @@ void CalibdEdxContainer::setPadWeights(const CalDet<float>* sigmaMap, const CalD
   weights.setMinCorrectionFactor(0.f);
   weights.setMaxCorrectionFactor(MaxWeight);
 
+  // the upper limit is for infinity: std::isfinite() has no effect with -ffast-math
+  auto isInRange = [](const float value, const float min) { return value > min && value < 1e10f; };
+
   // relative width of the charge, 0 if it was not measured
-  auto getWidth = [sigmaMap, gainMapResidual, &weights](const int32_t sector, const int32_t row, const int32_t pad) {
+  auto getWidth = [sigmaMap, gainMapResidual, &weights, &isInRange](const int32_t sector, const int32_t row, const int32_t pad) {
     if (!sigmaMap || !gainMapResidual) {
       return 0.f;
     }
     const int32_t globalPad = weights.globalPad(row, pad);
     const float sigma = sigmaMap->getValue(sector, globalPad);
     const float gain = gainMapResidual->getValue(sector, globalPad);
-    return (std::isfinite(sigma) && std::isfinite(gain) && sigma > 0.f && gain > MinGain) ? sigma / gain : 0.f;
+    return (isInRange(sigma, 0.f) && isInRange(gain, MinGain)) ? sigma / gain : 0.f;
   };
 
   std::array<std::vector<float>, NStacks> widths;
@@ -344,7 +347,7 @@ void CalibdEdxContainer::setPadWeights(const CalDet<float>* sigmaMap, const CalD
     }
   }
   const bool useWidth = std::all_of(median.begin(), median.end(), [](const float m) { return m > 0.f; });
-  if (!useWidth) {
+  if (!useWidth && (sigmaMap || gainMapResidual)) { // without maps: the caller wants the length of the pads
     LOGP(warning, "No width of the charge per pad available, the clusters are weighted with the length of the pads in the dE/dx");
   }
 

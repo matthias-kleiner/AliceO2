@@ -235,7 +235,8 @@ void GPURecoWorkflowSpec::finaliseCCDBTPC(ConcreteDataMatcher& matcher, void* ob
     if (dEdxCalibContainer->isCorrectionCCDB(o2::tpc::CalibsdEdx::CalPadWeights)) {
       LOGP(info, "Updating weights of the pads for the dE/dx from CCDB");
       const auto sigmaMap = gainMapResidual->find("SigmaMap");
-      mdEdxCalibContainerBufferNew.get()->setPadWeights(sigmaMap != gainMapResidual->end() ? &sigmaMap->second : nullptr, &gainMapResidual->at("GainMap"), parseStacks(mConfParam->dEdxPadWeightsExcludeStacks));
+      const auto gainMap = gainMapResidual->find("GainMap");
+      mdEdxCalibContainerBufferNew.get()->setPadWeights(sigmaMap != gainMapResidual->end() ? &sigmaMap->second : nullptr, gainMap != gainMapResidual->end() ? &gainMap->second : nullptr, parseStacks(mConfParam->dEdxPadWeightsExcludeStacks));
     }
   } else if (matcher == ConcreteDataMatcher(gDataOriginTPC, "PADTHRESHOLD", 0)) {
     LOGP(info, "Updating threshold map from CCDB");
