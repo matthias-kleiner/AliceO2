@@ -21,6 +21,7 @@
 #include <vector>
 #include "TPCCalibration/CalibLaserTracks.h"
 #include "TPCCalibration/TPCVDriftTglCalibration.h"
+#include "TPCCalibration/VDriftHelper.h"
 
 using namespace o2::tpc;
 using Data = std::vector<o2::dataformats::Triplet<float, float, float>>;
@@ -121,9 +122,53 @@ BOOST_AUTO_TEST_CASE(Laser_missingTP)
     calib.fill(tracks, (i % 10) ? 0.300f : 0.f);
   }
   other.fill(tracks, 0.f);
-  calib.merge(&other);
-  other.fill(tracks, 0.310f);
-  calib.merge(&other);
+  calib.merge(&other); // no TF with T/P
+  CalibLaserTracks last;
+  last.fill(tracks, 0.310f);
+  calib.merge(&last);
   calib.finalize();
+  BOOST_CHECK_EQUAL(calib.getCalibData().processedTFs, 102);
   BOOST_CHECK_CLOSE(calib.getCalibData().tp, (90 * 0.300f + 0.310f) / 91, 1e-3);
+}
+
+/// access to the functions which are called for each TF
+struct TestVDriftHelper : public VDriftHelper {
+  /// T/P values, one per minute, 0: no pressure
+  void setTP(const std::vector<float>& values, long start)
+  {
+    std::pair<std::vector<float>, std::vector<ULong64_t>> temperature, pressure;
+    for (size_t i = 0; i < values.size(); ++i) {
+      temperature.first.emplace_back(293.f);
+      pressure.first.emplace_back(values[i] > 0 ? 293.f / values[i] : 0.f);
+      temperature.second.emplace_back(start + i * 60000);
+      pressure.second.emplace_back(start + i * 60000);
+    }
+    mPTHelper.setTemperature(temperature, temperature);
+    mPTHelper.setPressure(pressure);
+  }
+  bool extractTP(VDriftCorrFact& vd) { return extractTPForVDrift(vd, 60000); }
+};
+
+BOOST_AUTO_TEST_CASE(VDriftHelper_missingTP)
+{
+  // reference T/P of a drift object without T/P: times without pressure do not count
+  constexpr long Start = 1760000000000;
+  VDriftCorrFact vd;
+  vd.refVDrift = 2.6f;
+  vd.firstTime = Start;
+  vd.lastTime = Start + 6 * 60000;
+
+  TestVDriftHelper helper;
+  for (const auto& values : {std::vector<float>(7, 0.300f), std::vector<float>{0.300f, 0.300f, 0.f, 0.300f, 0.f, 0.f, 0.300f}}) {
+    helper.setTP(values, Start);
+    vd.refTP = 0.f;
+    BOOST_CHECK(helper.extractTP(vd));
+    BOOST_CHECK_CLOSE(vd.refTP, 0.300f, 1e-3);
+  }
+
+  // no pressure at all: no reference
+  helper.setTP(std::vector<float>(7, 0.f), Start);
+  vd.refTP = 0.f;
+  BOOST_CHECK(!helper.extractTP(vd));
+  BOOST_CHECK_EQUAL(vd.refTP, 0.f);
 }

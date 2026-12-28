@@ -312,8 +312,10 @@ bool VDriftHelper::extractTPForVDrift(VDriftCorrFact& vdrift, int64_t tsStepMS)
   int countTP = 0;
 
   for (int64_t ts = tsStart; ts < tsEnd; ts += tsStepMS) {
-    meanTP += mPTHelper.getTP(ts);
-    ++countTP;
+    if (const float tp = mPTHelper.getTP(ts); tp > 0) { // 0 if there is no pressure for this time
+      meanTP += tp;
+      ++countTP;
+    }
   }
 
   if (countTP == 0) {

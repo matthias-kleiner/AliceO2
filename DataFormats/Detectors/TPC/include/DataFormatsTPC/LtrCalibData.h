@@ -48,6 +48,9 @@ struct LtrCalibData {
 
   static constexpr float MaxSideDiff = 0.05f; ///< maximum relative difference of the corrections of the A- and C-Side
 
+  /// \return true if the correction of one side is within +- 20% of the reference. false without a fit (correction 0) and for NaN
+  static bool isCloseToReference(float correction) { return std::abs(correction - 1.f) < 0.2; }
+
   /// relative difference of the corrections of both sides, 0 if one of them has no fit (correction 0)
   float getSideDiff() const
   {
@@ -64,7 +67,10 @@ struct LtrCalibData {
     if (getSideDiff() > MaxSideDiff) {
       return false;
     }
-    return (std::abs(dvCorrectionA - 1.f) < 0.2) || (std::abs(dvCorrectionC - 1.f) < 0.2);
+    // at least one side needs a fit, and each side with a fit has to be close to the reference
+    const bool hasFitA = dvCorrectionA != 0.f;
+    const bool hasFitC = dvCorrectionC != 0.f;
+    return (hasFitA || hasFitC) && (!hasFitA || isCloseToReference(dvCorrectionA)) && (!hasFitC || isCloseToReference(dvCorrectionC));
   }
 
   float getDriftVCorrection() const
@@ -72,14 +78,14 @@ struct LtrCalibData {
     float correction = 0;
     int nCorr = 0;
     // only allow +- 20% around reference correction
-    if (std::abs(dvCorrectionA - 1.f) < 0.2) {
+    if (isCloseToReference(dvCorrectionA)) {
       correction += dvCorrectionA;
       ++nCorr;
     } else {
       LOGP(warning, "abs(dvCorrectionA ({}) - 1) >= 0.2, not using for combined estimate", dvCorrectionA);
     }
 
-    if (std::abs(dvCorrectionC - 1.f) < 0.2) {
+    if (isCloseToReference(dvCorrectionC)) {
       correction += dvCorrectionC;
       ++nCorr;
     } else {

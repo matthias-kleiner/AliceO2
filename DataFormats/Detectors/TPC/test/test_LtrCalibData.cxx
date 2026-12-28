@@ -14,6 +14,8 @@
 #define BOOST_TEST_DYN_LINK
 
 #include <boost/test/unit_test.hpp>
+#include <limits>
+#include <utility>
 #include "DataFormatsTPC/LtrCalibData.h"
 
 using o2::tpc::LtrCalibData;
@@ -47,4 +49,36 @@ BOOST_AUTO_TEST_CASE(LtrCalibData_isValid)
   BOOST_CHECK(!isValid(1.f, 0.73f));
   BOOST_CHECK(!isValid(1.f, -11.f));
   BOOST_CHECK(!isValid(1.f, -1.f));
+
+  // the sides agree, but one of them is too far from the reference
+  BOOST_CHECK(isValid(1.18f, 1.19f));
+  BOOST_CHECK(!isValid(1.19f, 1.21f));
+  BOOST_CHECK(!isValid(1.21f, 1.19f));
+  BOOST_CHECK(!isValid(0.79f, 0.81f));
+
+  // only one side was fitted, too far from the reference
+  BOOST_CHECK(!isValid(1.21f, 0.f));
+  BOOST_CHECK(!isValid(0.f, 0.79f));
+
+  // failed fits
+  for (const float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+    BOOST_CHECK(!isValid(bad, 1.f));
+    BOOST_CHECK(!isValid(1.f, bad));
+    BOOST_CHECK(!isValid(bad, 0.f));
+  }
+}
+
+// normalizing to the measured drift velocity does not change it
+BOOST_AUTO_TEST_CASE(LtrCalibData_normalize)
+{
+  for (const auto& [corrA, corrC] : {std::pair{1.02f, 1.04f}, std::pair{1.17f, 1.19f}, std::pair{0.f, 0.95f}}) {
+    LtrCalibData ltr;
+    ltr.refVDrift = 2.6f;
+    ltr.dvCorrectionA = corrA;
+    ltr.dvCorrectionC = corrC;
+    BOOST_REQUIRE(ltr.isValid());
+    const float vDrift = ltr.getVDrift();
+    ltr.normalize();
+    BOOST_CHECK_CLOSE(ltr.getVDrift(), vDrift, 1e-3);
+  }
 }
