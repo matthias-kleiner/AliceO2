@@ -9,9 +9,11 @@
 // granted to it by virtue of its status as an Intergovernmental Organization
 // or submit itself to any jurisdiction.
 
+#include <charconv>
 #include <cmath>
 #include <memory>
 #include <regex>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <fmt/format.h>
@@ -29,6 +31,8 @@
 #include "TGrid.h"
 
 #include "CommonUtils/StringUtils.h"
+#include "DataFormatsTPC/Constants.h"
+#include "DataFormatsTPC/Defs.h"
 #include "Framework/Logger.h"
 #include "TPCBase/Mapper.h"
 #include "TPCBase/Utils.h"
@@ -216,6 +220,26 @@ std::vector<CalPad*> utils::readCalPads(const std::string_view fileName, const s
   return calPads;
 }
 
+std::vector<StackID> utils::parseStacks(const std::string& list)
+{
+  std::vector<StackID> stacks;
+  std::istringstream stream(list);
+  for (std::string entry; std::getline(stream, entry, ',');) {
+    int sector = -1;
+    int stack = -1;
+    const char* end = entry.data() + entry.size();
+    const auto first = std::from_chars(entry.data(), end, sector);
+    const bool separated = first.ec == std::errc() && first.ptr != end && *first.ptr == ':';
+    const auto second = separated ? std::from_chars(first.ptr + 1, end, stack) : first;
+    if (!separated || second.ec != std::errc() || second.ptr != end || sector < 0 || sector >= constants::MAXSECTOR || stack < 0 || stack >= GEMSTACKSPERSECTOR) {
+      LOGP(fatal, "Invalid entry '{}' in the list of GEM stacks '{}', expected <sector>:<stack> with sector 0-35 and stack 0-3", entry, list);
+    }
+    stacks.push_back({sector, static_cast<GEMstack>(stack)});
+  }
+  return stacks;
+}
+
+//______________________________________________________________________________
 std::vector<CalPad*> utils::readCalPads(const std::string_view fileName, const std::string_view calPadNames)
 {
   auto calPadNamesVec = tokenize(calPadNames, ",");

@@ -34,7 +34,10 @@
 #include "GPUdEdx.h"
 #include "MathUtils/Utils.h"
 #include "TPCBase/CalDet.h"
+#include "TPCBase/Utils.h"
 #include "TPCCalibration/CalculatedEdx.h"
+#include "TPCFastTransformPOD.h"
+#include "TPCReconstruction/TPCFastTransformHelperO2.h"
 
 namespace o2::tpc
 {
@@ -152,6 +155,32 @@ BOOST_AUTO_TEST_CASE(ExcludedStackAndRowBelowThreshold)
     BOOST_CHECK_CLOSE(other.dEdxTotIROC, same.dEdxTotIROC, 1e-3);
     BOOST_CHECK_CLOSE(other.dEdxMaxTPC, same.dEdxMaxTPC, 1e-3);
   }
+
+  // the same with the calibration and the correction map from outside, as in the reconstruction
+  auto calib = std::make_unique<CalibdEdxContainer>();
+  calib->setCorrectionCCDB(CalibsdEdx::CalPadWeights);
+  calib->setGainMapResidual(maps.at("GainMap"));
+  calib->setPadWeights(&maps.at("SigmaMap"), &maps.at("GainMap"), utils::parseStacks("1:0"));
+  o2::gpu::aligned_unique_buffer_ptr<o2::gpu::TPCFastTransformPOD> map;
+  o2::gpu::TPCFastTransformPOD::create(map, *TPCFastTransformHelperO2::instance()->create(0));
+  auto calcOutside = std::make_unique<CalculatedEdx>();
+  calcOutside->setPropagateParams(true);
+  calcOutside->setCalibration(*calib);
+  calcOutside->setTPCCorrMap(*map.get());
+  const auto outside = getdEdx(*calcOutside, 1000);
+  const auto own = getdEdx(*calc, 1000);
+  BOOST_CHECK_EQUAL(outside.dEdxTotTPC, own.dEdxTotTPC);
+  BOOST_CHECK_EQUAL(outside.dEdxMaxTPC, own.dEdxMaxTPC);
+  BOOST_CHECK_EQUAL(outside.NHitsSubThresholdIROC, own.NHitsSubThresholdIROC);
+}
+
+BOOST_AUTO_TEST_CASE(ListOfStacks)
+{
+  BOOST_CHECK(utils::parseStacks("").empty());
+  const auto stacks = utils::parseStacks("11:0,35:3");
+  BOOST_REQUIRE_EQUAL(stacks.size(), 2);
+  BOOST_CHECK(stacks[0].sector == 11 && stacks[0].type == GEMstack::IROCgem);
+  BOOST_CHECK(stacks[1].sector == 35 && stacks[1].type == GEMstack::OROC3gem);
 }
 
 /// dE/dx of the reconstruction, with a row without cluster in the OROC1, where the track has no cluster at all

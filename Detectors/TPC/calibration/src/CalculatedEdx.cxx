@@ -127,6 +127,10 @@ void CalculatedEdx::setTPCCorrMap(const o2::gpu::TPCFastTransform& corrMap, cons
 
 void CalculatedEdx::setTPCVDrift(const o2::tpc::VDriftCorrFact& v)
 {
+  if (!mTPCCorrMapFull) {
+    LOGP(error, "CalculatedEdx::setTPCVDrift() has no effect: the correction map is from outside and contains the drift velocity");
+    return;
+  }
   if (mRefit) {
     // see setTPCCorrMap() above: drop the now-stale refitter instead of leaving it dangling
     LOGP(warning, "CalculatedEdx::setTPCVDrift() called after setRefit(); invalidating the existing refitter, call setRefit() again before using it.");
@@ -137,10 +141,25 @@ void CalculatedEdx::setTPCVDrift(const o2::tpc::VDriftCorrFact& v)
   rebuildTPCCorrMapPOD();
 }
 
-void CalculatedEdx::setMembers(std::vector<o2::tpc::TPCClRefElem>* tpcTrackClIdxVecInput, const o2::tpc::ClusterNativeAccess& clIndex, std::vector<o2::tpc::TrackTPC>* vTPCTracksArrayInp)
+void CalculatedEdx::setTPCCorrMap(const o2::gpu::TPCFastTransformPOD& corrMap)
 {
-  mTracks = vTPCTracksArrayInp;
-  mTPCTrackClIdxVecInput = tpcTrackClIdxVecInput;
+  mRefit.reset();
+  mRefitExt.reset();
+  mTPCCorrMap = &corrMap;
+  mTPCCorrMapBuffer.reset();
+  mTPCCorrMapFull.reset();
+}
+
+void CalculatedEdx::setCalibration(const CalibdEdxContainer& calib)
+{
+  mCalibExternal = &calib;
+  mHasPadWeights = calib.isCorrectionCCDB(CalibsdEdx::CalPadWeights);
+}
+
+void CalculatedEdx::setMembers(std::span<const o2::tpc::TPCClRefElem> clusterReferences, const o2::tpc::ClusterNativeAccess& clIndex, std::span<const o2::tpc::TrackTPC> tracks)
+{
+  mTracks = tracks;
+  mClusterReferences = clusterReferences;
   mClusterIndex = &clIndex;
 }
 
@@ -153,14 +172,14 @@ void CalculatedEdx::setRefit(const unsigned int nHbfPerTf)
   auto sizeOcc = o2::gpu::GPUO2InterfaceRefit::fillOccupancyMapGetSize(nHbfPerTf, nullptr);
   mTPCRefitterOccMap.resize(sizeOcc);
   std::fill(mTPCRefitterOccMap.begin(), mTPCRefitterOccMap.end(), 0);
-  if (!mClusterIndex || !mTracks || !mTPCTrackClIdxVecInput) {
+  if (!mClusterIndex) {
     mRefit.reset();
     mTPCRefitterShMap.clear();
     return;
   }
   mTPCRefitterShMap.resize(mClusterIndex->nClustersTotal);
-  o2::gpu::GPUO2InterfaceRefit::fillSharedClustersAndOccupancyMap(mClusterIndex, *mTracks, mTPCTrackClIdxVecInput->data(), mTPCRefitterShMap.data(), mTPCRefitterOccMap.data(), nHbfPerTf);
-  mRefit = std::make_unique<o2::gpu::GPUO2InterfaceRefit>(mClusterIndex, mTPCCorrMap, mFieldNominalGPUBz, mTPCTrackClIdxVecInput->data(), nHbfPerTf, mTPCRefitterShMap.data(), mTPCRefitterOccMap.data(), mTPCRefitterOccMap.size());
+  o2::gpu::GPUO2InterfaceRefit::fillSharedClustersAndOccupancyMap(mClusterIndex, mTracks, mClusterReferences.data(), mTPCRefitterShMap.data(), mTPCRefitterOccMap.data(), nHbfPerTf);
+  mRefit = std::make_unique<o2::gpu::GPUO2InterfaceRefit>(mClusterIndex, mTPCCorrMap, mFieldNominalGPUBz, mClusterReferences.data(), nHbfPerTf, mTPCRefitterShMap.data(), mTPCRefitterOccMap.data(), mTPCRefitterOccMap.size());
 }
 
 void CalculatedEdx::fillMissingClusters(int missingClusters[4], const float minChargeTot[4], const float minChargeMax[4], int method, std::array<std::vector<float>, 5>& chargeTotROC, std::array<std::vector<float>, 5>& chargeMaxROC)
@@ -201,7 +220,7 @@ void CalculatedEdx::handleSameRowClusters(o2::tpc::TrackTPC& track, std::vector<
     unsigned char rowIndex = 0;
     unsigned int clusterIndexNumb = 0;
 
-    track.getClusterReference(*mTPCTrackClIdxVecInput, iCl, sectorIndex, rowIndex, clusterIndexNumb);
+    track.getClusterReference(mClusterReferences, iCl, sectorIndex, rowIndex, clusterIndexNumb);
 
     const auto rowKey = std::make_pair(sectorIndex, rowIndex);
     if (clustersByRow.find(rowKey) == clustersByRow.end()) {
@@ -225,7 +244,7 @@ void CalculatedEdx::handleSameRowClusters(o2::tpc::TrackTPC& track, std::vector<
     // proximity gate: skip the merge if any pair in the group is farther apart than the pad/time window
     float minPad = 1e9f, maxPad = -1e9f, minTime = 1e9f, maxTime = -1e9f;
     for (int clusterIdx : clusterIndices) {
-      const o2::tpc::ClusterNative& cl = track.getCluster(*mTPCTrackClIdxVecInput, clusterIdx, *mClusterIndex);
+      const o2::tpc::ClusterNative& cl = track.getCluster(mClusterReferences, clusterIdx, *mClusterIndex);
       minPad = std::min(minPad, cl.getPad());
       maxPad = std::max(maxPad, cl.getPad());
       minTime = std::min(minTime, cl.getTime());
@@ -315,7 +334,7 @@ void CalculatedEdx::gatherRowClusterData(o2::tpc::TrackTPC& track, std::vector<R
     fragmentClusters.reserve(clusterIndices.size());
     fragmentIsShared.reserve(clusterIndices.size());
     for (const int clusterIdx : clusterIndices) {
-      fragmentClusters.emplace_back(track.getCluster(*mTPCTrackClIdxVecInput, clusterIdx, *mClusterIndex));
+      fragmentClusters.emplace_back(track.getCluster(mClusterReferences, clusterIdx, *mClusterIndex));
       const auto& [fragSectorIndex, fragRowIndex, clusterIndexNumb] = clusterReferencesByIndex[clusterIdx];
       const unsigned int absoluteIndex = mClusterIndex->clusterOffset[fragSectorIndex][fragRowIndex] + clusterIndexNumb;
       fragmentIsShared.emplace_back(mRefit ? (mTPCRefitterShMap[absoluteIndex] & o2::gpu::GPUTPCGMMergedTrackHit::flagShared) : 0);
@@ -484,10 +503,10 @@ void CalculatedEdx::gatherRowClusterDataForRow(o2::tpc::TrackTPC& track, const s
     frag.isShared = fragmentIsShared[iFrag];
     frag.pad = std::clamp(static_cast<unsigned int>(cl.getPad() + 0.5f), static_cast<unsigned int>(0), Mapper::PADSPERROW[region][Mapper::getLocalRowFromGlobalRow(rowIndex)] - 1); // the left side of the pad is defined at e.g. 3.5 and the right side at 4.5
     frag.occupancy = getOccupancy(cl.getTime());
-    frag.threshold = mCalibCont.getZeroSupressionThreshold(sectorIndex, rowIndex, frag.pad);
-    frag.gain = mCalibCont.getGain(sectorIndex, rowIndex, frag.pad);
-    frag.gainResidual = mCalibCont.getResidualGain(sectorIndex, rowIndex, frag.pad);
-    frag.padWeight = mCalibCont.getPadWeight(sectorIndex, rowIndex, frag.pad);
+    frag.threshold = getCalib().getZeroSupressionThreshold(sectorIndex, rowIndex, frag.pad);
+    frag.gain = getCalib().getGain(sectorIndex, rowIndex, frag.pad);
+    frag.gainResidual = getCalib().getResidualGain(sectorIndex, rowIndex, frag.pad);
+    frag.padWeight = getCalib().getPadWeight(sectorIndex, rowIndex, frag.pad);
 
     row.fragments.emplace_back(std::move(frag));
   }
@@ -497,10 +516,10 @@ void CalculatedEdx::gatherRowClusterDataForRow(o2::tpc::TrackTPC& track, const s
     row.mergedFragment.cl = buildMergedClusterSum(fragmentClusters);
     row.mergedFragment.pad = std::clamp(static_cast<unsigned int>(row.mergedFragment.cl.getPad() + 0.5f), static_cast<unsigned int>(0), Mapper::PADSPERROW[region][Mapper::getLocalRowFromGlobalRow(rowIndex)] - 1);
     row.mergedFragment.occupancy = getOccupancy(row.mergedFragment.cl.getTime());
-    row.mergedFragment.threshold = mCalibCont.getZeroSupressionThreshold(sectorIndex, rowIndex, row.mergedFragment.pad);
-    row.mergedFragment.gain = mCalibCont.getGain(sectorIndex, rowIndex, row.mergedFragment.pad);
-    row.mergedFragment.gainResidual = mCalibCont.getResidualGain(sectorIndex, rowIndex, row.mergedFragment.pad);
-    row.mergedFragment.padWeight = mCalibCont.getPadWeight(sectorIndex, rowIndex, row.mergedFragment.pad);
+    row.mergedFragment.threshold = getCalib().getZeroSupressionThreshold(sectorIndex, rowIndex, row.mergedFragment.pad);
+    row.mergedFragment.gain = getCalib().getGain(sectorIndex, rowIndex, row.mergedFragment.pad);
+    row.mergedFragment.gainResidual = getCalib().getResidualGain(sectorIndex, rowIndex, row.mergedFragment.pad);
+    row.mergedFragment.padWeight = getCalib().getPadWeight(sectorIndex, rowIndex, row.mergedFragment.pad);
     row.mergedFragment.isShared = row.fragments[0].isShared; // preserves the historical "first fragment's isShared" choice for a merged sample
   }
 
@@ -605,7 +624,7 @@ void CalculatedEdx::gatherRowClusterDataForRow(o2::tpc::TrackTPC& track, const s
       }
       const int missingRegion = Mapper::REGION[missingRow];
       const unsigned char missingPadClamped = std::clamp(static_cast<unsigned int>(missingPad + 0.5f), static_cast<unsigned int>(0), Mapper::PADSPERROW[missingRegion][Mapper::getLocalRowFromGlobalRow(missingRow)] - 1);
-      if (mCalibCont.isDead(static_cast<unsigned int>(sectorIndex), static_cast<gpu::tpccf::Row>(missingRow), static_cast<gpu::tpccf::Pad>(missingPadClamped))) {
+      if (getCalib().isDead(static_cast<unsigned int>(sectorIndex), static_cast<gpu::tpccf::Row>(missingRow), static_cast<gpu::tpccf::Pad>(missingPadClamped))) {
         row.missingClusterGapDeadOrEdge = true;
         break;
       }
@@ -830,8 +849,8 @@ void CalculatedEdx::calculatedEdxFromRowData(const std::vector<RowClusterData>& 
 
       // residual dE/dx correction on tgl and sector plane
       if ((settings.correctionMask & CorrectionFlags::dEdxResidual) == CorrectionFlags::dEdxResidual) {
-        corrTot = mCalibCont.getResidualCorrection(row.stackID, ChargeType::Tot, row.trackSnapshot.getTgl(), row.trackSnapshot.getSnp());
-        corrMax = mCalibCont.getResidualCorrection(row.stackID, ChargeType::Max, row.trackSnapshot.getTgl(), row.trackSnapshot.getSnp());
+        corrTot = getCalib().getResidualCorrection(row.stackID, ChargeType::Tot, row.trackSnapshot.getTgl(), row.trackSnapshot.getSnp());
+        corrMax = getCalib().getResidualCorrection(row.stackID, ChargeType::Max, row.trackSnapshot.getTgl(), row.trackSnapshot.getSnp());
         if (corrTot > 0) {
           chargeTot /= corrTot;
         };
@@ -1318,7 +1337,7 @@ float CalculatedEdx::getTrackTopologyCorrectionPol(const o2::tpc::TrackTPC& trac
   const float absRelPad = std::abs(padTmp - int(padTmp + 0.5f));
   const float relTime = cl.getTime() - int(cl.getTime() + 0.5f);
 
-  const float effectiveLength = mCalibCont.getTopologyCorrection(region, chargeType, tanTheta, snp, z, absRelPad, relTime, threshold, charge);
+  const float effectiveLength = getCalib().getTopologyCorrection(region, chargeType, tanTheta, snp, z, absRelPad, relTime, threshold, charge);
   return effectiveLength;
 }
 

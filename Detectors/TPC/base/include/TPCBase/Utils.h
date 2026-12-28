@@ -21,6 +21,7 @@
 #include <vector>
 #include <string_view>
 
+#include "DataFormatsTPC/Defs.h"
 #include "TPCBase/CalDet.h"
 
 class TObjArray;
@@ -50,6 +51,9 @@ void saveCanvases(std::vector<TCanvas*>& canvases, std::string_view outDir, std:
 void saveCanvas(TCanvas& c, std::string_view outDir, std::string_view types, std::string nameAdd = "");
 std::vector<CalPad*> readCalPads(const std::string_view fileName, const std::vector<std::string>& calPadNames);
 std::vector<CalPad*> readCalPads(const std::string_view fileName, const std::string_view calPadNames);
+
+/// \return GEM stacks of a comma-separated list of <sector>:<stack>, sector 0-35 and stack 0-3; fatal error for an invalid entry
+std::vector<StackID> parseStacks(const std::string& list);
 
 /// Merge cal pad objects from different files
 ///

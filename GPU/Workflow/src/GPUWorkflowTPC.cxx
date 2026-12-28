@@ -31,10 +31,8 @@
 #include "CalibdEdxContainer.h"
 #include "TPCZSLinkMapping.h"
 
-#include <charconv>
 #include <filesystem>
 #include <memory>
-#include <sstream>
 #include <stdexcept>
 #include <cstring>
 #include <string>
@@ -48,29 +46,6 @@ using namespace o2::header;
 using namespace o2::gpu;
 using namespace o2::base;
 using namespace o2::dataformats;
-
-namespace
-{
-/// \return returns the GEM stacks of a comma-separated list of <sector>:<stack>
-std::vector<o2::tpc::StackID> parseStacks(const std::string& list)
-{
-  std::vector<o2::tpc::StackID> stacks;
-  std::istringstream stream(list);
-  for (std::string entry; std::getline(stream, entry, ',');) {
-    int32_t sector = -1;
-    int32_t stack = -1;
-    const char* end = entry.data() + entry.size();
-    const auto first = std::from_chars(entry.data(), end, sector);
-    const bool separated = first.ec == std::errc() && first.ptr != end && *first.ptr == ':';
-    const auto second = separated ? std::from_chars(first.ptr + 1, end, stack) : first;
-    if (!separated || second.ec != std::errc() || second.ptr != end || sector < 0 || sector >= o2::tpc::constants::MAXSECTOR || stack < 0 || stack >= o2::tpc::GEMSTACKSPERSECTOR) {
-      LOGP(fatal, "Invalid entry '{}' in GPU_global.dEdxPadWeightsExcludeStacks={}, expected <sector>:<stack> with sector 0-35 and stack 0-3", entry, list);
-    }
-    stacks.push_back({sector, static_cast<o2::tpc::GEMstack>(stack)});
-  }
-  return stacks;
-}
-} // namespace
 
 void GPURecoWorkflowSpec::initFunctionTPCCalib(InitContext& ic)
 {
@@ -111,7 +86,7 @@ void GPURecoWorkflowSpec::initFunctionTPCCalib(InitContext& ic)
   }
 
   if (mConfig->configReconstruction.tpc.dEdxUsePadWeights) {
-    const auto excluded = parseStacks(mConfParam->dEdxPadWeightsExcludeStacks);
+    const auto excluded = o2::tpc::utils::parseStacks(mConfParam->dEdxPadWeightsExcludeStacks);
     LOGP(info, "Weighting the clusters in the dE/dx with the resolution of their pad, {} GEM stacks are excluded", excluded.size());
     mCalibObjects.mdEdxCalibContainer->setCorrectionCCDB(o2::tpc::CalibsdEdx::CalPadWeights);
     mCalibObjects.mdEdxCalibContainer->setPadWeights(nullptr, nullptr, excluded); // length of the pads until the map is loaded
@@ -236,7 +211,7 @@ void GPURecoWorkflowSpec::finaliseCCDBTPC(ConcreteDataMatcher& matcher, void* ob
       LOGP(info, "Updating weights of the pads for the dE/dx from CCDB");
       const auto sigmaMap = gainMapResidual->find("SigmaMap");
       const auto gainMap = gainMapResidual->find("GainMap");
-      mdEdxCalibContainerBufferNew.get()->setPadWeights(sigmaMap != gainMapResidual->end() ? &sigmaMap->second : nullptr, gainMap != gainMapResidual->end() ? &gainMap->second : nullptr, parseStacks(mConfParam->dEdxPadWeightsExcludeStacks));
+      mdEdxCalibContainerBufferNew.get()->setPadWeights(sigmaMap != gainMapResidual->end() ? &sigmaMap->second : nullptr, gainMap != gainMapResidual->end() ? &gainMap->second : nullptr, o2::tpc::utils::parseStacks(mConfParam->dEdxPadWeightsExcludeStacks));
     }
   } else if (matcher == ConcreteDataMatcher(gDataOriginTPC, "PADTHRESHOLD", 0)) {
     LOGP(info, "Updating threshold map from CCDB");

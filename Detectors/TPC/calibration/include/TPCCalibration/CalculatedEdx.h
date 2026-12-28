@@ -125,7 +125,7 @@ struct dEdxSettings {
   std::string debugRootFile = "dEdxDebug.root";                                                  ///< debug streamer output file used if mDebug is set
 };
 
-/// \brief per-cluster info needed by the calculatedEdx()/calculatedEdxMultipleSettings() overloads that take clusters directly instead of extracting them from the track via mTPCTrackClIdxVecInput/mClusterIndex
+/// \brief per-cluster info needed by the calculatedEdx()/calculatedEdxMultipleSettings() overloads that take clusters directly instead of extracting them from the track via mClusterReferences/mClusterIndex
 /// isShared cannot be looked up from mTPCRefitterShMap for externally supplied clusters, so it must be supplied by the caller
 struct ClInfo {
   unsigned char sectorIndex = 0;
@@ -143,11 +143,18 @@ class CalculatedEdx
 
   ~CalculatedEdx() = default;
 
-  /// set the member variables
-  /// \param tpcTrackClIdxVecInput TPCClRefElem member variable
-  /// \param clIndex ClusterNativeAccess member variable
-  /// \param vTPCTracksArrayInp vector of tpc tracks
-  void setMembers(std::vector<o2::tpc::TPCClRefElem>* tpcTrackClIdxVecInput, const o2::tpc::ClusterNativeAccess& clIndex, std::vector<o2::tpc::TrackTPC>* vTPCTracksArrayInp);
+  /// set the tracks and clusters of a timeframe; nothing is copied, to be called again when the data moved
+  /// \param clusterReferences cluster references of the tracks
+  /// \param clIndex native clusters
+  /// \param tracks tpc tracks
+  void setMembers(std::span<const o2::tpc::TPCClRefElem> clusterReferences, const o2::tpc::ClusterNativeAccess& clIndex, std::span<const o2::tpc::TrackTPC> tracks);
+
+  /// same as above, for vectors
+  void setMembers(std::vector<o2::tpc::TPCClRefElem>* tpcTrackClIdxVecInput, const o2::tpc::ClusterNativeAccess& clIndex, std::vector<o2::tpc::TrackTPC>* vTPCTracksArrayInp) { setMembers(std::span<const o2::tpc::TPCClRefElem>{*tpcTrackClIdxVecInput}, clIndex, std::span<const o2::tpc::TrackTPC>{*vTPCTracksArrayInp}); }
+
+  /// use calibration objects from outside instead of the ones of this object, for several objects in parallel threads; not copied, has to stay valid
+  /// \param calib calibration container; if it contains weights of the pads, CalibsdEdx::CalPadWeights has to be set in it
+  void setCalibration(const CalibdEdxContainer& calib);
 
   /// set the refitter
   void setRefit(const unsigned int nHbfPerTf = 32);
@@ -157,6 +164,9 @@ class CalculatedEdx
   /// must be recreated with a new setRefit() call before further use
   /// \param corrMapRef with lumiScale >= 0, the map is scaled as in the reconstruction: (corrMap - corrMapRef) * lumiScale + corrMapRef
   void setTPCCorrMap(const o2::gpu::TPCFastTransform& corrMap, const o2::gpu::TPCFastTransform* corrMapRef = nullptr, float lumiScale = -1.f);
+
+  /// use the map of the reconstruction, which contains the drift velocity; not copied, has to stay valid. The own map is deleted, so setTPCVDrift() must not be called afterwards. Before setRefit()
+  void setTPCCorrMap(const o2::gpu::TPCFastTransformPOD& corrMap);
 
   /// Should be called before setRefit(), and after setTPCCorrMap() if that is used too; if called after setRefit()
   /// instead, the existing refitter is dropped and must be recreated with a new setRefit() call before further use
@@ -260,7 +270,7 @@ class CalculatedEdx
   /// \param mergeableRows (sector, row) keys of groups with >1 cluster that pass the setSameRowMaxPadDiff()/setSameRowMaxTimeDiff() proximity gate, i.e. are eligible for dEdxSettings::sameRowClusterMethod to merge them; a group missing from here (be it size 1, or size >1 but far apart -- looper legs) is always emitted as one sample per raw cluster, regardless of sameRowClusterMethod
   void handleSameRowClusters(o2::tpc::TrackTPC& track, std::vector<std::pair<unsigned char, unsigned char>>& rowOrder, std::map<std::pair<unsigned char, unsigned char>, std::vector<int>>& clustersByRow, std::set<std::pair<unsigned char, unsigned char>>& mergeableRows, std::map<int, std::tuple<unsigned char, unsigned char, unsigned int>>& clusterReferencesByIndex);
 
-  /// same as handleSameRowClusters() above, but groups externally supplied clusters instead of the track's clusters accessed via mTPCTrackClIdxVecInput/mClusterIndex
+  /// same as handleSameRowClusters() above, but groups externally supplied clusters instead of the track's clusters accessed via mClusterReferences/mClusterIndex
   /// \param rowOrder (sector, row) keys in the order they are first encountered while scanning clusters (0..clusters.size()-1), i.e. the order they were supplied in
   /// \param mergeableRows (sector, row) keys of groups with >1 cluster that pass the setSameRowMaxPadDiff()/setSameRowMaxTimeDiff() proximity gate, i.e. are eligible for dEdxSettings::sameRowClusterMethod to merge them; a group missing from here (be it size 1, or size >1 but far apart -- looper legs) is always emitted as one sample per raw cluster, regardless of sameRowClusterMethod
   void handleSameRowClusters(const std::vector<o2::tpc::ClusterNative>& clusters, const ClInfoVec& clusterInfos, std::vector<std::pair<unsigned char, unsigned char>>& rowOrder, std::map<std::pair<unsigned char, unsigned char>, std::vector<int>>& clustersByRow, std::set<std::pair<unsigned char, unsigned char>>& mergeableRows);
@@ -288,13 +298,13 @@ class CalculatedEdx
   /// \param overlaps overlaps with other tracks, one entry per cluster reference of the track (CorrectdEdxOverlaps::getOverlaps()), used by the settings with CorrectionFlags::Overlaps
   void calculatedEdxMultipleSettings(TrackTPC& track, std::vector<dEdxInfo>& outputs, AverageOccupancy& averageOcc, const std::vector<dEdxSettings>& settingsList, const MCCompLabel* mcLabel = nullptr, std::span<const ClusterOverlap> overlaps = {});
 
-  /// same as calculatedEdx() above, but takes the track's clusters and per-cluster info directly instead of extracting them from the track via mTPCTrackClIdxVecInput/mClusterIndex
+  /// same as calculatedEdx() above, but takes the track's clusters and per-cluster info directly instead of extracting them from the track via mClusterReferences/mClusterIndex
   /// with setRefit(), the track is refit on the passed clusters, which must be in the track's cluster order
   /// \param clusters clusters of the track, one entry per entry in clusterInfos
   /// \param clusterInfos per-cluster (sectorIndex, rowIndex, isShared), one entry per entry in clusters
   void calculatedEdx(TrackTPC& track, const std::vector<o2::tpc::ClusterNative>& clusters, const ClInfoVec& clusterInfos, dEdxInfo& output, AverageOccupancy& averageOcc, float low = 2.f / 128.f, float high = 77.f / 128.f, CorrectionFlags correctionMask = CorrectionFlags::TopologyPol | CorrectionFlags::dEdxResidual, ClusterFlags clusterMask = ClusterFlags::None, int subthresholdMethod = 0, int stackBoundaryMethod = 0, const char* debugRootFile = "dEdxDebug.root", float maxSubthresholdChargeTot = 100000.f, float maxSubthresholdChargeMax = 100000.f, int sameRowClusterMethod = 2);
 
-  /// same as calculatedEdxMultipleSettings() above, but takes the track's clusters and per-cluster info directly instead of extracting them from the track via mTPCTrackClIdxVecInput/mClusterIndex
+  /// same as calculatedEdxMultipleSettings() above, but takes the track's clusters and per-cluster info directly instead of extracting them from the track via mClusterReferences/mClusterIndex
   /// with setRefit(), the track is refit on the passed clusters, which must be in the track's cluster order
   /// \param clusters clusters of the track, one entry per entry in clusterInfos
   /// \param clusterInfos per-cluster (sectorIndex, rowIndex, isShared), one entry per entry in clusters
@@ -530,10 +540,13 @@ class CalculatedEdx
   /// set the weights of the pads from the maps of TPC/Calib/PadGainResidual, if they were asked for with setLoadPadWeights()
   void setPadWeights(const std::unordered_map<std::string, o2::tpc::CalDet<float>>& residualMaps);
 
-  std::vector<TrackTPC>* mTracks{nullptr};                    ///< vector containing the tpc tracks which will be processed
-  std::vector<TPCClRefElem>* mTPCTrackClIdxVecInput{nullptr}; ///< input vector with TPC tracks cluster indicies
+  /// \return calibration from outside if it was set, else the own one
+  const CalibdEdxContainer& getCalib() const { return mCalibExternal ? *mCalibExternal : mCalibCont; }
+
+  std::span<const TrackTPC> mTracks{};                        //!< tpc tracks which will be processed
+  std::span<const TPCClRefElem> mClusterReferences{};         //!< cluster references of the tracks
   const o2::tpc::ClusterNativeAccess* mClusterIndex{nullptr}; ///< needed to access clusternative with tpctracks
-  const o2::gpu::TPCFastTransformPOD* mTPCCorrMap{nullptr};   ///< cluster correction maps helper; flattened from mTPCCorrMapFull by rebuildTPCCorrMapPOD(); this is the only pointer setRefit()'s GPUO2InterfaceRefit ever sees
+  const o2::gpu::TPCFastTransformPOD* mTPCCorrMap{nullptr};   ///< cluster correction maps helper; flattened from mTPCCorrMapFull by rebuildTPCCorrMapPOD(), or the map from outside; this is the only pointer setRefit()'s GPUO2InterfaceRefit ever sees
   o2::gpu::aligned_unique_buffer_ptr<o2::gpu::TPCFastTransformPOD> mTPCCorrMapBuffer;
   std::unique_ptr<o2::gpu::TPCFastTransform> mTPCCorrMapFull;               ///< regular (non-POD), exclusively-owned transform mutated by setTPCCorrMap()/setTPCVDrift(); rebuildTPCCorrMapPOD() re-flattens it into mTPCCorrMap/mTPCCorrMapBuffer after every change
   std::vector<unsigned char> mTPCRefitterShMap;                             ///< externally set TPC clusters sharing map
@@ -559,6 +572,7 @@ class CalculatedEdx
   bool mLoadPadWeights{false};                                                                  ///< load the weights of the pads together with the residual gain map
   std::vector<StackID> mExcludedStacks;                                                         ///< GEM stacks without weight
   CalibdEdxContainer mCalibCont;                                                                ///< calibration container
+  const CalibdEdxContainer* mCalibExternal{nullptr};                                            //!< calibration from outside, used instead of mCalibCont
   std::unordered_map<std::string, std::unique_ptr<o2::utils::TreeStreamRedirector>> mStreamers; ///< debug streamers, keyed by output file name so each debugRootFile gets its own tree
   long mDebugTrackIndex{-1};                                                                    ///< running index of the track being processed, written to the debug trees so per-cluster rows can be grouped back into tracks
   bool mWarnedMissingRefit{false};                                                              ///< the missing refitter error was already printed
