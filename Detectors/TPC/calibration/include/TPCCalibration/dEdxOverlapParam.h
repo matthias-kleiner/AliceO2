@@ -25,6 +25,7 @@ namespace o2::tpc
 ///   a = scaleSwallowed * s + scaleNeighbours * n / (1 + saturationNeighbours * n) + scaleFree * f^powerFree
 /// s, n: expected charge of the tracks without and with an own cluster in the row, relative to the expected charge of the track; f: charge of the clusters without track, relative to the mean charge of the track.
 /// The constants were fitted with minimum ionising pions in Pb-Pb collisions.
+/// Diffusion, drift velocity, time bin and shaping time are not set here, they are taken from ParameterGas, ParameterElectronics and the calibration of the drift velocity.
 struct dEdxOverlapParam : public o2::conf::ConfigurableParamHelper<dEdxOverlapParam> {
   float scaleSwallowed = 0.97f;       ///< tracks without own cluster in the row
   float scaleNeighbours = 0.90f;      ///< tracks with an own cluster
@@ -37,6 +38,25 @@ struct dEdxOverlapParam : public o2::conf::ConfigurableParamHelper<dEdxOverlapPa
   float distanceScale = 8.f;
   float weightSubThreshold = 0.5f; ///< weight of the rows below threshold relative to the mean weight of the clusters in the same GEM stack
   int iterations = 3;              ///< f needs the corrected mean charge of the track
+
+  // search for the neighbours
+  int maxGap = 4;         ///< largest distance of two clusters of a track with an interpolation between them [rows]
+  float windowPad = 5.f;  ///< largest distance of a neighbour to the cluster [pads]
+  float windowTime = 6.f; ///< same in time [time bins]
+  float maxdEdx = 1000.f; ///< larger dE/dx of a neighbour are cut
+
+  // two tracks are the same particle if one has no cluster next to the other one in more than minRowsSame rows and in more than minFractionSame of the clusters. In MC 92 % of these pairs are the same particle
+  int minRowsSame = 6;
+  float minFractionSame = 0.3f;
+  float maxDistancePadSame = 1.f;   ///< largest distance to the cluster of the other track in such a row [pads]
+  float maxDistanceTimeSame = 1.5f; ///< same in time [time bins]
+
+  // width of the pulse
+  float sigmaPadResponse = 0.05f; ///< width of the pad response [cm]. Not measured; 0 or 0.1 cm change the charge per track by less than 0.05 %
+  float minSigmaPad = 0.4f;       ///< range of the measured width of the clusters without track [pads]
+  float maxSigmaPad = 1.2f;
+  float minSigmaTime = 0.5f; ///< same in time [time bins]
+  float maxSigmaTime = 1.5f;
 
   O2ParamDef(dEdxOverlapParam, "TPCdEdxOverlap");
 };

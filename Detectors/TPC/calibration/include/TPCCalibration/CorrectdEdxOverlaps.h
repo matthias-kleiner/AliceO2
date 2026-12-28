@@ -23,6 +23,7 @@
 #include <vector>
 #include "DataFormatsTPC/ClusterNative.h"
 #include "DataFormatsTPC/TrackTPC.h"
+#include "DataFormatsTPC/VDriftCorrFact.h"
 #include "GPUTPCGeometry.h"
 #include "TPCCalibration/dEdxOverlapParam.h"
 
@@ -53,6 +54,7 @@ struct ClusterOverlap {
 /// How to use, once per timeframe after the reconstruction of all tracks:
 /// CorrectdEdxOverlaps overlaps;
 /// overlaps.setNThreads(8);
+/// overlaps.setTPCVDrift(vDriftCorrFact);                     // calibrated drift velocity, optional
 /// overlaps.process(clusterIndex, tracks, clusterReferences); // the dE/dx of the tracks has to be filled
 /// overlaps.getOverlaps(iTrack);                              // one entry per cluster reference of the track, input of CalculatedEdx
 class CorrectdEdxOverlaps
@@ -60,6 +62,9 @@ class CorrectdEdxOverlaps
  public:
   /// \param nThreads number of threads, one sector per task
   void setNThreads(const int nThreads) { mNThreads = nThreads; }
+
+  /// set the calibrated drift velocity; without it the nominal one of ParameterGas is used
+  void setTPCVDrift(const VDriftCorrFact& v) { mVDrift = v.getVDrift(); }
 
   /// calculate the overlaps of all clusters of all tracks, with the constants of dEdxOverlapParam
   void process(const ClusterNativeAccess& clusters, std::span<const TrackTPC> tracks, std::span<const TPCClRefElem> clusterReferences);
@@ -102,6 +107,14 @@ class CorrectdEdxOverlaps
     float z;
   };
 
+  /// contributions to the width of the pulse of a track, the same for all clusters
+  struct PulseWidth {
+    float diffusionT;  ///< [sqrt(cm)]
+    float diffusionL;  ///< [sqrt(cm)]
+    float electronics; ///< [time bins]
+    float timeBin;     ///< drift length in a time bin [cm]
+  };
+
   /// buffers of a thread, kept for all sectors
   struct Buffers {
     std::array<std::vector<RowPoint>, Geo::NROWS> points; ///< sorted in time
@@ -114,6 +127,9 @@ class CorrectdEdxOverlaps
     std::vector<uint64_t> pairs;
     size_t getMemory() const;
   };
+
+  /// \return width of the pulse from the parameters of the gas and of the electronics and the drift velocity
+  PulseWidth getPulseWidth() const;
 
   /// positions of all tracks in the rows of a sector, from their clusters and between them; sets the weights of the clusters
   void fillPoints(int sector, Buffers& buffers);
@@ -142,6 +158,8 @@ class CorrectdEdxOverlaps
   std::vector<uint8_t> mHasSameParticle{}; ///< per track
   std::vector<uint32_t> mFirstOverlap{};   ///< per track
   std::vector<ClusterOverlap> mOverlaps{};
+  PulseWidth mPulseWidth{};
+  float mVDrift = 0.f; ///< calibrated drift velocity [cm/us], 0: not set
   size_t mMemory = 0;
   int mNThreads = 1;
 };

@@ -22,7 +22,9 @@
 #include <vector>
 #include "DataFormatsTPC/ClusterNative.h"
 #include "DataFormatsTPC/TrackTPC.h"
+#include "DataFormatsTPC/VDriftCorrFact.h"
 #include "GPUTPCGeometry.h"
+#include "TPCBase/ParameterGas.h"
 #include "TPCCalibration/CorrectdEdxOverlaps.h"
 
 namespace o2::tpc
@@ -165,6 +167,35 @@ BOOST_AUTO_TEST_CASE(SwallowedTrack)
       BOOST_CHECK_GT(overlaps[i].tracks, 0.f);
       BOOST_CHECK_LT(overlaps[i].tracks, 0.6f);
     }
+  }
+}
+
+BOOST_AUTO_TEST_CASE(DriftVelocity)
+{
+  Event event;
+  event.addTrack(1.f, 1000.f, always);
+  event.addTrack(1.2f, 1002.f, always);
+  event.build();
+  auto getCharges = [&event]() {
+    std::vector<float> charges;
+    for (const auto& overlap : event.overlaps.getOverlaps(0)) {
+      charges.push_back(overlap.tracks);
+    }
+    return charges;
+  };
+  const auto nominal = getCharges();
+  VDriftCorrFact vDrift;
+  vDrift.refVDrift = ParameterGas::Instance().DriftV;
+  event.overlaps.setTPCVDrift(vDrift);
+  event.overlaps.process(event.access, event.tracks, event.references);
+  const auto same = getCharges();
+  BOOST_CHECK_EQUAL_COLLECTIONS(nominal.begin(), nominal.end(), same.begin(), same.end());
+  vDrift.corrFact = 0.9f; // slower: longer pulses in time bins, more charge from the other track
+  event.overlaps.setTPCVDrift(vDrift);
+  event.overlaps.process(event.access, event.tracks, event.references);
+  const auto slower = getCharges();
+  for (int i = 0; i < Event::NRows; ++i) {
+    BOOST_CHECK_GT(slower[i], nominal[i]);
   }
 }
 

@@ -19,29 +19,17 @@
 #include <limits>
 #include <thread>
 #include "DataFormatsTPC/Constants.h"
+#include "DataFormatsTPC/PIDResponse.h"
+#include "TPCBase/ParameterElectronics.h"
+#include "TPCBase/ParameterGas.h"
 
 using namespace o2::tpc;
 
 namespace
 {
-constexpr int MaxGap = 4;        // largest distance in rows of two clusters of a track with an interpolation between them
-constexpr float WindowPad = 5.f; // largest distance of a neighbour to the cluster
-constexpr float WindowTime = 6.f;
-constexpr int MinRowsSame = 6;          // two tracks are the same particle if one has no cluster next to the other one in more rows than this ...
-constexpr float MinFractionSame = 0.3f; // ... and in more than this fraction of the clusters. In MC 92 % of these pairs are the same particle
-constexpr float MaxdEdx = 1000.f;       // larger dE/dx of a neighbour are cut
-constexpr float DefaultdEdx = 50.f;     // for neighbours without dE/dx: minimum ionising particle
-constexpr int Window = 2;               // the cluster finder uses the peak +- 2 pads and time bins
+constexpr int Window = 2; // the cluster finder uses the peak +- 2 pads and time bins (InnerNeighbors and OuterNeighbors in CfConsts.h)
 constexpr int NWindow = 2 * Window + 1;
 constexpr int Margin = 2 * Window; // of the map of the peaks
-
-// width of the pulse
-constexpr float DiffusionT = 0.0209f; // [sqrt(cm)]
-constexpr float DiffusionL = 0.0221f;
-constexpr float SigmaPadResponse = 0.05f; // [cm]
-constexpr float SigmaElectronics = 0.45f; // [time bins]
-constexpr float DriftLength = 250.f;
-constexpr float TimeBinCm = 2.58f * 0.2f; // drift velocity [cm/us] x time bin [us], the overlaps do not need a better value
 
 using Pulse = std::array<float, NWindow>;
 
@@ -64,13 +52,13 @@ float toPad(const int row, const float y) { return y / o2::gpu::GPUTPCGeometry::
 
 /// call function(point) for all points in the time window around points[index], without the point itself
 template <typename Points, typename Function>
-void forNeighbours(const Points& points, const size_t index, Function&& function)
+void forNeighbours(const Points& points, const size_t index, const float window, Function&& function)
 {
   const float time = points[index].time;
-  for (size_t j = index + 1; j < points.size() && points[j].time < time + WindowTime; ++j) {
+  for (size_t j = index + 1; j < points.size() && points[j].time < time + window; ++j) {
     function(points[j]);
   }
-  for (size_t j = index; j > 0 && points[j - 1].time >= time - WindowTime; --j) {
+  for (size_t j = index; j > 0 && points[j - 1].time >= time - window; --j) {
     function(points[j - 1]);
   }
 }
@@ -104,11 +92,24 @@ void CorrectdEdxOverlaps::forSectors(std::vector<Buffers>& buffers, Function&& f
   }
 }
 
+CorrectdEdxOverlaps::PulseWidth CorrectdEdxOverlaps::getPulseWidth() const
+{
+  const auto& gas = ParameterGas::Instance();
+  const auto& electronics = ParameterElectronics::Instance();
+  // standard deviation of the pulse t^4 exp(-4 t / PeakingTime), SAMPAProcessing::getGamma4()
+  const float sigmaElectronics = std::sqrt(5.f) / 4.f * electronics.PeakingTime;
+  const float vDrift = mVDrift > 0.f ? mVDrift : gas.DriftV;
+  return {gas.DiffT, gas.DiffL, sigmaElectronics / electronics.ZbinWidth, vDrift * electronics.ZbinWidth};
+}
+
 void CorrectdEdxOverlaps::process(const ClusterNativeAccess& clusters, std::span<const TrackTPC> tracks, std::span<const TPCClRefElem> clusterReferences)
 {
   mClusters = &clusters;
   mTracks = tracks;
   mClusterReferences = clusterReferences;
+  mPulseWidth = getPulseWidth();
+  const float maxdEdx = dEdxOverlapParam::Instance().maxdEdx;
+  const float defaultdEdx = PIDResponse().getMIP(); // for neighbours without dE/dx: minimum ionising particle
 
   const size_t nTracks = tracks.size();
   mTrackInfo.resize(nTracks);
@@ -119,7 +120,7 @@ void CorrectdEdxOverlaps::process(const ClusterNativeAccess& clusters, std::span
   for (size_t i = 0; i < nTracks; ++i) {
     const auto& track = tracks[i];
     const float dEdx = track.getdEdx().dEdxTotTPC;
-    mTrackInfo[i] = {dEdx > 0.f ? std::min(dEdx, MaxdEdx) : DefaultdEdx, track.getTgl(), track.getX(), track.getZ()};
+    mTrackInfo[i] = {dEdx > 0.f ? std::min(dEdx, maxdEdx) : defaultdEdx, track.getTgl(), track.getX(), track.getZ()};
     uint64_t sectors = 0;
     for (int k = 0; k < track.getNClusterReferences(); ++k) {
       uint8_t sector = 0;
@@ -194,8 +195,8 @@ void CorrectdEdxOverlaps::fillPoints(const int sector, Buffers& buffers)
       while (after < nHits && hits[after].row == hit.row) {
         ++after;
       }
-      const bool hasBefore = before >= 0 && hits[before].sector == sector && std::abs(hits[before].row - hit.row) <= MaxGap;
-      const bool hasAfter = after < nHits && hits[after].sector == sector && std::abs(hits[after].row - hit.row) <= MaxGap;
+      const bool hasBefore = before >= 0 && hits[before].sector == sector && std::abs(hits[before].row - hit.row) <= param.maxGap;
+      const bool hasAfter = after < nHits && hits[after].sector == sector && std::abs(hits[after].row - hit.row) <= param.maxGap;
       const float x = Geo::Row2X(hit.row);
       const uint32_t overlap = mFirstOverlap[iTrack] + k;
       RowPoint point{toPad(hit.row, hit.y), hit.time, 0.f, iTrack, hit.index, overlap};
@@ -233,8 +234,7 @@ void CorrectdEdxOverlaps::fillPoints(const int sector, Buffers& buffers)
 
 void CorrectdEdxOverlaps::findPairs(const int sector, Buffers& buffers) const
 {
-  constexpr float MaxDistancePad = 1.f;
-  constexpr float MaxDistanceTime = 1.5f;
+  const auto& param = dEdxOverlapParam::Instance();
   for (int row = 0; row < Geo::NROWS; ++row) {
     const auto& points = buffers.points[row];
     for (size_t i = 0; i < points.size(); ++i) {
@@ -247,11 +247,11 @@ void CorrectdEdxOverlaps::findPairs(const int sector, Buffers& buffers) const
       const float time = cluster.getTime();
       int64_t closest = -1;
       float minDistance = std::numeric_limits<float>::max();
-      forNeighbours(points, i, [&](const RowPoint& other) {
+      forNeighbours(points, i, param.windowTime, [&](const RowPoint& other) {
         const float dPad = other.pad - pad;
         const float dTime = other.time - time;
         const float distance = dPad * dPad + 0.5f * dTime * dTime;
-        if (other.track != own.track && (other.cluster < 0 || other.cluster == own.cluster) && std::abs(dPad) < MaxDistancePad && std::abs(dTime) < MaxDistanceTime && distance < minDistance) {
+        if (other.track != own.track && (other.cluster < 0 || other.cluster == own.cluster) && std::abs(dPad) < param.maxDistancePadSame && std::abs(dTime) < param.maxDistanceTimeSame && distance < minDistance) {
           minDistance = distance;
           closest = other.track;
         }
@@ -265,6 +265,7 @@ void CorrectdEdxOverlaps::findPairs(const int sector, Buffers& buffers) const
 
 void CorrectdEdxOverlaps::selectSameParticle(std::vector<Buffers>& buffers)
 {
+  const auto& param = dEdxOverlapParam::Instance();
   std::vector<uint64_t> pairs;
   for (auto& buffer : buffers) {
     pairs.insert(pairs.end(), buffer.pairs.begin(), buffer.pairs.end());
@@ -278,7 +279,7 @@ void CorrectdEdxOverlaps::selectSameParticle(std::vector<Buffers>& buffers)
     const auto nRows = std::distance(first, last);
     const auto track = static_cast<uint32_t>(*first >> 32);
     const auto other = static_cast<uint32_t>(*first);
-    if (nRows > MinRowsSame && nRows > MinFractionSame * mTracks[other].getNClusterReferences()) {
+    if (nRows > param.minRowsSame && nRows > param.minFractionSame * mTracks[other].getNClusterReferences()) {
       mSameParticle.emplace_back(*first);
       mHasSameParticle[track] = 1;
     }
@@ -350,16 +351,16 @@ void CorrectdEdxOverlaps::calculateRow(const int sector, const int row, Buffers&
     const float clusterPad = cluster.getPad();
     nearTracks.clear();
     nearFree.clear();
-    forNeighbours(points, i, [&](const RowPoint& other) {
-      if (other.track != own.track && std::abs(other.pad - clusterPad) <= WindowPad && !isSameParticle(own.track, other.track)) {
+    forNeighbours(points, i, param.windowTime, [&](const RowPoint& other) {
+      if (other.track != own.track && std::abs(other.pad - clusterPad) <= param.windowPad && !isSameParticle(own.track, other.track)) {
         nearTracks.emplace_back(&other);
       }
     });
-    while (firstFree < freeClusters.size() && freeClusters[firstFree].first < own.time - WindowTime) {
+    while (firstFree < freeClusters.size() && freeClusters[firstFree].first < own.time - param.windowTime) {
       ++firstFree;
     }
-    for (size_t j = firstFree; j < freeClusters.size() && freeClusters[j].first < own.time + WindowTime; ++j) {
-      if (std::abs(clusters[freeClusters[j].second].getPad() - clusterPad) <= WindowPad) {
+    for (size_t j = firstFree; j < freeClusters.size() && freeClusters[j].first < own.time + param.windowTime; ++j) {
+      if (std::abs(clusters[freeClusters[j].second].getPad() - clusterPad) <= param.windowPad) {
         nearFree.emplace_back(freeClusters[j].second);
       }
     }
@@ -410,7 +411,7 @@ void CorrectdEdxOverlaps::calculateRow(const int sector, const int row, Buffers&
     };
 
     const auto& info = mTrackInfo[own.track];
-    const float drift = std::clamp(DriftLength - std::abs(info.z + info.tgl * (Geo::Row2X(row) - info.x)), 0.f, DriftLength);
+    const float drift = std::clamp(Geo::TPCLength() - std::abs(info.z + info.tgl * (Geo::Row2X(row) - info.x)), 0.f, Geo::TPCLength());
     const float charge = getCharge(own);
     float swallowed = 0.f;
     float neighbours = 0.f;
@@ -418,15 +419,15 @@ void CorrectdEdxOverlaps::calculateRow(const int sector, const int row, Buffers&
       const float tan2 = other->tanPhi * other->tanPhi;
       const float tgl = mTrackInfo[other->track].tgl;
       const float dzdx2 = tgl * tgl * (1.f + tan2);
-      const float sigmaPad = std::sqrt(DiffusionT * DiffusionT * drift + SigmaPadResponse * SigmaPadResponse + tan2 * padHeight * padHeight / 12.f) / padWidth;
-      const float sigmaTime = std::sqrt((DiffusionL * DiffusionL * drift + dzdx2 * padHeight * padHeight / 12.f) / (TimeBinCm * TimeBinCm) + SigmaElectronics * SigmaElectronics);
+      const float sigmaPad = std::sqrt(mPulseWidth.diffusionT * mPulseWidth.diffusionT * drift + param.sigmaPadResponse * param.sigmaPadResponse + tan2 * padHeight * padHeight / 12.f) / padWidth;
+      const float sigmaTime = std::sqrt((mPulseWidth.diffusionL * mPulseWidth.diffusionL * drift + dzdx2 * padHeight * padHeight / 12.f) / (mPulseWidth.timeBin * mPulseWidth.timeBin) + mPulseWidth.electronics * mPulseWidth.electronics);
       const bool isSwallowed = other->cluster < 0 || other->cluster == own.cluster;
       (isSwallowed ? swallowed : neighbours) += getFraction(other->pad, other->time, sigmaPad, sigmaTime) * getCharge(*other) / charge;
     }
     float free = 0.f;
     for (const int j : nearFree) {
       const auto& other = clusters[j];
-      free += getFraction(other.getPad(), other.getTime(), std::clamp(other.getSigmaPad(), 0.4f, 1.2f), std::clamp(other.getSigmaTime(), 0.5f, 1.5f)) * other.getQtot();
+      free += getFraction(other.getPad(), other.getTime(), std::clamp(other.getSigmaPad(), param.minSigmaPad, param.maxSigmaPad), std::clamp(other.getSigmaTime(), param.minSigmaTime, param.maxSigmaTime)) * other.getQtot();
     }
     auto& overlap = mOverlaps[own.overlap];
     overlap.tracks = param.scaleSwallowed * swallowed + param.scaleNeighbours * neighbours / (1.f + param.saturationNeighbours * neighbours);
