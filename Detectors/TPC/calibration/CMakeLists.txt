@@ -199,7 +199,7 @@ o2_add_test(CorrectdEdxOverlaps
 
 o2_add_test(CalculatedEdxWeights
             COMPONENT_NAME calibration
-            PUBLIC_LINK_LIBRARIES O2::TPCCalibration
+            PUBLIC_LINK_LIBRARIES O2::TPCCalibration O2::GPUTracking
             SOURCES test/testO2TPCCalculatedEdxWeights.cxx
             ENVIRONMENT O2_ROOT=${CMAKE_BINARY_DIR}/stage
             LABELS tpc)

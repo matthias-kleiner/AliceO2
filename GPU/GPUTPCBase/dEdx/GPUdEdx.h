@@ -67,7 +67,7 @@ GPUdi() void GPUdEdx::checkSubThresh(int32_t roc)
 {
   if (roc != mLastROC) {
     if (mNSubThresh && mCount + mNSubThresh <= MAX_NCL) {
-      const float weight = mWeightCount ? mWeightSum / mWeightCount : 1.f;
+      const float weight = mWeightCount ? mWeightSum / mWeightCount : 0.f; // without cluster in this ROC the charge is not known: only the truncation of the unweighted mean removes the row
       for (int32_t i = 0; i < mNSubThresh; i++) {
         mChargeTot[mCount] = {(GPUCA_PAR_DEDX_STORAGE_TYPE_A)mSubThreshMinTot, (GPUCA_PAR_DEDX_STORAGE_TYPE_A)weight};
         mChargeMax[mCount++] = {(GPUCA_PAR_DEDX_STORAGE_TYPE_A)mSubThreshMinMax, (GPUCA_PAR_DEDX_STORAGE_TYPE_A)weight};

@@ -10,7 +10,7 @@
 // or submit itself to any jurisdiction.
 
 /// \file testO2TPCCalculatedEdxWeights.cxx
-/// \brief Weights of the pads: map of the weights, and dE/dx of a track with an excluded GEM stack
+/// \brief Weights of the pads: map of the weights, and dE/dx of a track with an excluded GEM stack, in CalculatedEdx and in GPUdEdx
 
 #define BOOST_TEST_MODULE Test TPC CalculatedEdxWeights
 #define BOOST_TEST_MAIN
@@ -29,7 +29,9 @@
 #include "CalibdEdxContainer.h"
 #include "DataFormatsTPC/ClusterNative.h"
 #include "DataFormatsTPC/TrackTPC.h"
+#include "GPUParam.h"
 #include "GPUTPCGeometry.h"
+#include "GPUdEdx.h"
 #include "MathUtils/Utils.h"
 #include "TPCBase/CalDet.h"
 #include "TPCCalibration/CalculatedEdx.h"
@@ -150,6 +152,43 @@ BOOST_AUTO_TEST_CASE(ExcludedStackAndRowBelowThreshold)
     BOOST_CHECK_CLOSE(other.dEdxTotIROC, same.dEdxTotIROC, 1e-3);
     BOOST_CHECK_CLOSE(other.dEdxMaxTPC, same.dEdxMaxTPC, 1e-3);
   }
+}
+
+/// dE/dx of the reconstruction, with a row without cluster in the OROC1, where the track has no cluster at all
+/// \param isExcluded cluster in the excluded GEM stack
+o2::gpu::GPUdEdxInfo getdEdxGPU(const CalibdEdxContainer& calib, const bool isExcluded, const bool usePadWeights)
+{
+  constexpr int FirstRowOROC1 = 63;
+  o2::gpu::GPUCalibObjectsConst objects{};
+  objects.dEdxCalibContainer = const_cast<CalibdEdxContainer*>(&calib);
+  o2::gpu::GPUParam param{};
+  param.SetDefaults(5.f);
+  param.rec.tpc.dEdxUsePadWeights = usePadWeights;
+  o2::gpu::GPUdEdx dEdx;
+  dEdx.clear();
+  dEdx.fillSubThreshold(FirstRowOROC1);
+  for (int row = FirstRowOROC1 - 1; row > 40; --row) {
+    dEdx.fillCluster(100.f, 50.f, row, isExcluded ? 1 : 0, 0.f, 0.3f, objects, 50.f, 0.5f * Geo::NPads(row), 0.f, usePadWeights);
+  }
+  o2::gpu::GPUdEdxInfo info{};
+  dEdx.computedEdx(info, param);
+  return info;
+}
+
+BOOST_AUTO_TEST_CASE(RowBelowThresholdInStackWithoutCluster)
+{
+  auto maps = getMaps();
+  auto calib = std::make_unique<CalibdEdxContainer>();
+  calib->setPadWeights(&maps["SigmaMap"], &maps["GainMap"], {{1, GEMstack::IROCgem}});
+  const auto unweighted = getdEdxGPU(*calib, false, false);
+  BOOST_CHECK_EQUAL(unweighted.NHitsSubThresholdOROC1 - unweighted.NHitsOROC1, 1);
+  BOOST_CHECK_GT(unweighted.dEdxTotTPC, 0.f);
+  const auto weighted = getdEdxGPU(*calib, false, true); // all pads have the same width
+  BOOST_CHECK_CLOSE(weighted.dEdxTotTPC, unweighted.dEdxTotTPC, 1.f);
+  BOOST_CHECK_CLOSE(weighted.dEdxMaxTPC, unweighted.dEdxMaxTPC, 1.f);
+  const auto excluded = getdEdxGPU(*calib, true, true); // no cluster with a weight
+  BOOST_CHECK_EQUAL(excluded.dEdxTotTPC, 0.f);
+  BOOST_CHECK_EQUAL(excluded.dEdxMaxTPC, 0.f);
 }
 
 } // namespace o2::tpc
