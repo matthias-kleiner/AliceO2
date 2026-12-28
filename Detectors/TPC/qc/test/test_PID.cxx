@@ -21,7 +21,10 @@
 #include "TPCQC/PID.h"
 #include <array>
 #include <cmath>
+#include <functional>
+#include <limits>
 #include <utility>
+#include <vector>
 
 BOOST_AUTO_TEST_CASE(ReadWriteROOTFile)
 {
@@ -76,6 +79,41 @@ BOOST_AUTO_TEST_CASE(Sector)
           const auto& hist = pid.getMapOfHisto().at("hdEdxTotMIPVsSec")[iRoc];
           BOOST_CHECK_EQUAL(hist->GetEntries(), 1);
           BOOST_CHECK_SMALL(hist->GetMean(1) - 18. * phi / o2::constants::math::TwoPI, 1e-3);
+        }
+      }
+    }
+  }
+}
+
+// tracks whose field can not be calculated are in the underflow of the sector histograms, and not in a normal sector
+BOOST_AUTO_TEST_CASE(InvalidOuterParameters)
+{
+  using Track = o2::track::TrackParCov;
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const std::vector<std::function<void(Track&)>> changes{
+    [nan](Track& outer) { outer.setSnp(nan); },
+    [](Track& outer) { outer.setSnp(1.0001f); },
+    [nan](Track& outer) { outer.setX(nan); },
+    [nan](Track& outer) { outer.setAlpha(nan); },
+    [](Track& outer) { outer = Track(); }};
+  for (const auto& change : changes) {
+    for (const float x : {85.f, 90.f}) { // at 90 cm the first histogram needs no extrapolation
+      auto track = makeTrack(1, 0.17f, 5.f);
+      track.setX(x);
+      auto outer = track.getOuterParam();
+      change(outer);
+      track.setOuterParam(std::move(outer));
+      o2::tpc::qc::PID pid;
+      pid.initializeHistograms();
+      pid.processTrack(track, 1);
+      for (const auto& name : {"hdEdxTotMIPVsSec", "hdEdxMaxMIPVsSec"}) {
+        for (const auto& hist : pid.getMapOfHisto().at(name)) {
+          const int nBins = hist->GetNbinsX();
+          auto hist2D = dynamic_cast<TH2*>(hist.get());
+          BOOST_REQUIRE(hist2D);
+          BOOST_CHECK_EQUAL(hist2D->GetEntries(), 1);
+          BOOST_CHECK_EQUAL(hist2D->Integral(0, 0, 0, -1), 1);         // underflow
+          BOOST_CHECK_EQUAL(hist2D->Integral(1, nBins + 1, 0, -1), 0); // sectors and overflow
         }
       }
     }

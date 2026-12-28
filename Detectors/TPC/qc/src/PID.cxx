@@ -56,19 +56,27 @@ const auto binsdEdxMax_Log = o2::tpc::qc::helpers::makeLogBinning(binNumber, 5, 
 namespace
 {
 /// Field for the extrapolation of a track inside of the TPC. It is calculated from the change of the direction between the inner and the outer parameters, since the field of the run is not known here.
-/// \return false if the track is too short or bends by more than 90 degrees
+/// \return false if the track is too short, bends by more than 90 degrees, or if the parameters are not valid
 bool getFieldFromTrack(const o2::tpc::TrackTPC& track, float& bz)
 {
   constexpr float MinLengthX = 10.f; // cm
   const auto& outer = track.getOuterParam();
+  // the conditions are written such that they are not fulfilled for NaN
+  if (!(std::abs(track.getSnp()) < 1.f && std::abs(outer.getSnp()) < 1.f)) {
+    return false;
+  }
   const float dAlpha = outer.getAlpha() - track.getAlpha();
   const float dx = outer.getX() * std::cos(dAlpha) - outer.getY() * std::sin(dAlpha) - track.getX();
   const float phiOuter = std::asin(outer.getSnp()) + dAlpha; // in the frame of the inner parameters
   const float curvaturePerField = track.getCurvature(1.f);
-  if (dx < MinLengthX || std::cos(phiOuter) <= 0.f || curvaturePerField == 0.f) {
+  if (!(dx >= MinLengthX && std::cos(phiOuter) > 0.f && curvaturePerField != 0.f)) {
     return false;
   }
-  bz = (std::sin(phiOuter) - track.getSnp()) / (dx * curvaturePerField);
+  const float field = (std::sin(phiOuter) - track.getSnp()) / (dx * curvaturePerField);
+  if (!std::isfinite(field)) {
+    return false;
+  }
+  bz = field;
   return true;
 }
 } // namespace
