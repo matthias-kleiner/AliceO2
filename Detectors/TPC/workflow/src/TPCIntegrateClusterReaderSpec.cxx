@@ -12,6 +12,7 @@
 /// @file   TPCIntegrateClusterReaderSpec.cxx
 
 #include <limits>
+#include <map>
 #include <vector>
 #include <boost/algorithm/string/predicate.hpp>
 
@@ -164,7 +165,7 @@ void IntegratedClusterReader::run(ProcessingContext& pc)
     } else {
       fillIndices();
     }
-    LOGP(info, "Processing {} TFs out ouf {} TFs with first index in chain {}", mLastTF, mIndices.size(), mChainEntry);
+    LOGP(info, "Processing {} TFs (-1: all TFs of this lane) out ouf {} TFs with first index in chain {}", mLastTF, mIndices.size(), mChainEntry);
   }
 
   if (mChainEntry >= mIndices.size() || (mLastTF != -1 && (pc.services().get<o2::framework::TimingInfo>().tfCounter >= mLastTF))) {
@@ -360,7 +361,7 @@ void IntegratedClusterReader::fillIndicesFromMeta()
   uint32_t countTFs = (mLastTF != -1) ? 0 : metaChain.GetEntries();
 
   // storage of relevant indices per file
-  std::unordered_map<int, std::vector<std::tuple<unsigned long, int, int>>> indices_per_file;
+  std::map<int, std::vector<std::tuple<unsigned long, int, int>>> indices_per_file; // sorted, to read the files in their order
 
   // in case processing doesnt start from the first TF, the first TF to be processed needs to be defined
   for (unsigned long i = 0; i < metaChain.GetEntries(); i++) {
@@ -380,6 +381,8 @@ void IntegratedClusterReader::fillIndicesFromMeta()
   mLastTF = countTFs;
 
   if (!indices_per_file.empty()) {
+    // each lane has its own list of TFs and stops at its end: the lanes do not get the same number of TFs
+    mLastTF = -1;
     mChainEntry = mIndices.size();
     int counterFile = 0;
     for (auto& indices : indices_per_file) {

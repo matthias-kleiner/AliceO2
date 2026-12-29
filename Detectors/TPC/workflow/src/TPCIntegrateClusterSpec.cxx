@@ -38,6 +38,13 @@ namespace o2
 namespace tpc
 {
 
+unsigned int getIndexCurrents3D(const unsigned int slice, const int sector, const int row, const float pad)
+{
+  // the position can be more than half a pad behind the last pad, which would be the first pad of the next row
+  const int nearestPad = std::clamp(static_cast<int>(pad + 0.5f), 0, Mapper::instance().getNumberOfPadsInRowSector(row) - 1);
+  return slice * Mapper::getNumberOfPadsPerSide() + (sector % SECTORSPERSIDE) * Mapper::getPadsInSector() + Mapper::GLOBALPADOFFSET[Mapper::REGION[row]] + Mapper::OFFSETCRUGLOBAL[row] + nearestPad;
+}
+
 class TPCIntegrateClusters : public Task
 {
  public:
@@ -112,9 +119,7 @@ class TPCIntegrateClusters : public Task
                 ++mBufferCurrents.mINClC[sliceInTF];
               }
             } else {
-              const int pad = static_cast<int>(cl.getPad() + 0.5f);
-              const int region = Mapper::REGION[irow];
-              const unsigned int index = sliceInTF * Mapper::getNumberOfPadsPerSide() + (isector % SECTORSPERSIDE) * Mapper::getPadsInSector() + Mapper::GLOBALPADOFFSET[region] + Mapper::OFFSETCRUGLOBAL[irow] + pad;
+              const unsigned int index = getIndexCurrents3D(sliceInTF, isector, irow, cl.getPad());
 
               if (index >= mBufferCurrents.mIQMaxA.size()) {
                 LOGP(warning, "Index {} is larger than max index {}", index, mBufferCurrents.mIQMaxA.size());

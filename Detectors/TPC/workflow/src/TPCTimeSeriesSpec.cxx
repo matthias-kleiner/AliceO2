@@ -783,7 +783,8 @@ class TPCTimeSeries : public Task
         // fill bins
         for (auto bin : bins) {
           // make DCA cut - select only good tracks. Without vertices there is no DCAz (dcaz = 0) to cut on
-          if ((std::abs(dcar - bufferDCAMedR[bin]) < (bufferDCARMSR[bin] * mCutRMS)) && ((dcaz == 0) || (std::abs(dcaz - bufferDCAMedZ[bin]) < (bufferDCARMSZ[bin] * mCutRMS)))) {
+          // the RMS is 0 if there is only one track in the bin, this track has to pass
+          if ((std::abs(dcar - bufferDCAMedR[bin]) <= (bufferDCARMSR[bin] * mCutRMS)) && ((dcaz == 0) || (std::abs(dcaz - bufferDCAMedZ[bin]) <= (bufferDCARMSZ[bin] * mCutRMS)))) {
             const auto gID = val.gID[i];
             mAvgEff[bin][0].addValue(hasITS);
             // count tpc only tracks not matched

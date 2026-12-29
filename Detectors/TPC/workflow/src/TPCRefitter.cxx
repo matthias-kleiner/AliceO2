@@ -9,6 +9,9 @@
 // granted to it by virtue of its status as an Intergovernmental Organization
 // or submit itself to any jurisdiction.
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <random>
 #include <vector>
 #include <TStopwatch.h>
@@ -16,6 +19,7 @@
 #include "DataFormatsGlobalTracking/RecoContainer.h"
 #include "DataFormatsGlobalTracking/RecoContainerCreateTracksVariadic.h"
 #include "SimulationDataFormat/MCCompLabel.h"
+#include "SimulationDataFormat/DigitizationContext.h"
 #include "TPCCalibration/VDriftHelper.h"
 #include "TPCFastTransformPOD.h"
 #include "ReconstructionDataFormats/GlobalTrackID.h"
@@ -51,6 +55,25 @@ using GTrackID = o2::dataformats::GlobalTrackID;
 using TBracket = o2::math_utils::Bracketf_t;
 
 using timeEst = o2::dataformats::TimeStampWithError<float, float>;
+
+int findCollision(const o2::steer::DigitizationContext& context, const int source, const int event, const float timeBin, const o2::InteractionRecord& startIR)
+{
+  const auto& records = context.getEventRecords();
+  const auto& parts = context.getEventParts();
+  int collision = -1;
+  float minDiff = std::numeric_limits<float>::max();
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (std::none_of(parts[i].begin(), parts[i].end(), [source, event](const auto& part) { return (part.sourceID == source) && (part.entryID == event); })) {
+      continue;
+    }
+    const float diff = std::abs(records[i].differenceInBC(startIR) / static_cast<float>(o2::tpc::constants::LHCBCPERTIMEBIN) - timeBin);
+    if (diff < minDiff) {
+      minDiff = diff;
+      collision = i;
+    }
+  }
+  return collision;
+}
 
 class TPCRefitterSpec final : public Task
 {
@@ -640,9 +663,13 @@ bool TPCRefitterSpec::processTPCTrack(o2::tpc::TrackTPC tr, o2::MCCompLabel lbl,
     if (!lbl.isValid() || !(mcTrack = mcReader.getTrack(lbl))) {
       return false;
     }
-    long bc = mIntRecs[lbl.getEventID()].differenceInBC(mStartIR); // bunch crossing of the interaction from the start of the TF
-    float bcTB = bc / 8.;                                          // the same in TPC timebins (drift time offset is in the fast transform T0)
-                                                                   // create MC truth track in O2 format
+    const int collision = findCollision(*mcReader.getDigitizationContext(), lbl.getSourceID(), lbl.getEventID(), tr.getTime0(), mStartIR);
+    if (collision < 0) {
+      return false;
+    }
+    long bc = mIntRecs[collision].differenceInBC(mStartIR); // bunch crossing of the interaction from the start of the TF
+    float bcTB = bc / 8.;                                   // the same in TPC timebins (drift time offset is in the fast transform T0)
+                                                            // create MC truth track in O2 format
     std::array<float, 3> xyz{(float)mcTrack->GetStartVertexCoordinatesX(), (float)mcTrack->GetStartVertexCoordinatesY(), (float)mcTrack->GetStartVertexCoordinatesZ()},
       pxyz{(float)mcTrack->GetStartVertexMomentumX(), (float)mcTrack->GetStartVertexMomentumY(), (float)mcTrack->GetStartVertexMomentumZ()};
     TParticlePDG* pPDG = TDatabasePDG::Instance()->GetParticle(mcTrack->GetPdgCode());

@@ -252,6 +252,18 @@ o2_add_test(workflow
             PUBLIC_LINK_LIBRARIES O2::TPCWorkflow
             ENVIRONMENT O2_ROOT=${CMAKE_BINARY_DIR}/stage)
 
+o2_add_test(integrate-cluster
+            COMPONENT_NAME tpc
+            LABELS tpc workflow
+            SOURCES test/test_TPCIntegrateCluster.cxx
+            PUBLIC_LINK_LIBRARIES O2::TPCWorkflow)
+
+o2_add_test(refitter
+            COMPONENT_NAME tpc
+            LABELS tpc workflow
+            SOURCES test/test_TPCRefitter.cxx
+            PUBLIC_LINK_LIBRARIES O2::TPCWorkflowStudies)
+
 o2_add_executable(digits-to-rawzs
                   COMPONENT_NAME tpc
                   PUBLIC_LINK_LIBRARIES O2::TPCBase O2::SimulationDataFormat O2::GPUO2Interface O2::DetectorsRaw O2::TPCReconstruction
