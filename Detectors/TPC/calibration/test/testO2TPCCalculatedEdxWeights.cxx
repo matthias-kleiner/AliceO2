@@ -15,6 +15,7 @@
 #define BOOST_TEST_MODULE Test TPC CalculatedEdxWeights
 #define BOOST_TEST_MAIN
 #define BOOST_TEST_DYN_LINK
+#include <boost/property_tree/ptree.hpp>
 #include <boost/test/unit_test.hpp>
 
 #include <filesystem>
@@ -27,6 +28,7 @@
 #include "TFile.h"
 #include "GPUO2ExternalUser.h"
 #include "CalibdEdxContainer.h"
+#include "CommonUtils/ConfigurableParam.h"
 #include "DataFormatsTPC/ClusterNative.h"
 #include "DataFormatsTPC/TrackTPC.h"
 #include "GPUParam.h"
@@ -36,6 +38,7 @@
 #include "TPCBase/CalDet.h"
 #include "TPCBase/Utils.h"
 #include "TPCCalibration/CalculatedEdx.h"
+#include "TPCCalibration/dEdxOverlapParam.h"
 #include "TPCFastTransformPOD.h"
 #include "TPCReconstruction/TPCFastTransformHelperO2.h"
 
@@ -98,12 +101,12 @@ BOOST_AUTO_TEST_CASE(MapOfWeights)
 /// dE/dx of a track from the IROC of sector 0 to the excluded IROC of sector 1, with a row without cluster in sector 0
 /// \param useOverlaps with the correction for overlapping tracks, but without overlaps
 /// \param isGapTaken another cluster is in the row without cluster
-dEdxInfo getdEdx(CalculatedEdx& calc, const int chargeExcluded, const bool useOverlaps = false, const bool isGapTaken = false)
+/// \param MissingRow row without cluster, from 30 on downwards in the excluded GEM stack, -1: none
+dEdxInfo getdEdx(CalculatedEdx& calc, const int chargeExcluded, const bool useOverlaps = false, const bool isGapTaken = false, const int MissingRow = 35)
 {
   constexpr int FirstRow = 40;
   constexpr int Boundary = 30;
   constexpr int LastRow = 25;
-  constexpr int MissingRow = 35;
   constexpr int Charge = 100;
   std::vector<ClusterNative> clusters;
   ClInfoVec infos;
@@ -160,6 +163,25 @@ BOOST_AUTO_TEST_CASE(ExcludedStackAndRowBelowThreshold)
   // the row without cluster is only filled if there is no other cluster
   BOOST_CHECK_EQUAL(getdEdx(*calc, 100, true, false).NHitsSubThresholdIROC, 16);
   BOOST_CHECK_EQUAL(getdEdx(*calc, 100, true, true).NHitsSubThresholdIROC, 15);
+  // a row without cluster in the excluded GEM stack is not filled
+  const auto noGap = getdEdx(*calc, 100, false, false, -1);
+  for (const bool useOverlaps : {false, true}) {
+    const auto gapExcluded = getdEdx(*calc, 100, useOverlaps, false, 28);
+    BOOST_CHECK_EQUAL(gapExcluded.NHitsSubThresholdIROC, 15);
+    BOOST_CHECK_EQUAL(gapExcluded.NHitsIROC, 15);
+    if (!useOverlaps) {
+      BOOST_CHECK_CLOSE(gapExcluded.dEdxTotTPC, noGap.dEdxTotTPC, 1e-4);
+    }
+  }
+  // without correction of the charge if the number of iterations makes no sense, and nothing left from the track before
+  o2::conf::ConfigurableParam::setValue("TPCdEdxOverlap", "iterations", 0);
+  const auto noIteration = getdEdx(*calc, 100, true);
+  o2::conf::ConfigurableParam::setValue("TPCdEdxOverlap", "iterations", -1);
+  const auto negative = getdEdx(*calc, 100, true);
+  o2::conf::ConfigurableParam::setValue("TPCdEdxOverlap", "iterations", 3);
+  BOOST_CHECK_GT(noIteration.dEdxTotTPC, 0.f);
+  BOOST_CHECK_EQUAL(negative.dEdxTotTPC, noIteration.dEdxTotTPC);
+  BOOST_CHECK_EQUAL(negative.dEdxTotIROC, noIteration.dEdxTotIROC);
   for (const int charge : {10, 1000}) {
     const auto other = getdEdx(*calc, charge);
     BOOST_CHECK_CLOSE(other.dEdxTotTPC, same.dEdxTotTPC, 1e-3);
@@ -185,6 +207,23 @@ BOOST_AUTO_TEST_CASE(ExcludedStackAndRowBelowThreshold)
   BOOST_CHECK_EQUAL(outside.NHitsSubThresholdIROC, own.NHitsSubThresholdIROC);
 }
 
+BOOST_AUTO_TEST_CASE(ResidualMapsWithoutGainMap)
+{
+  auto maps = getMaps();
+  maps.erase("GainMap");
+  const auto file = std::filesystem::temp_directory_path() / ("testO2TPCCalculatedEdxWeights_noGain_" + std::to_string(getpid()) + ".root");
+  {
+    TFile f(file.c_str(), "RECREATE");
+    f.WriteObjectAny(&maps, "std::unordered_map<std::string, o2::tpc::CalDet<float>>", "ccdb_object");
+  }
+  auto calc = std::make_unique<CalculatedEdx>();
+  calc->setPropagateParams(true);
+  calc->setLoadPadWeights(true);
+  BOOST_CHECK_NO_THROW(calc->setGainMapResidualFromFile(file.parent_path().c_str(), ("/" + file.filename().string()).c_str(), "ccdb_object"));
+  std::filesystem::remove(file);
+  BOOST_CHECK_GT(getdEdx(*calc, 100).dEdxTotTPC, 0.f); // weights from the length of the pads
+}
+
 BOOST_AUTO_TEST_CASE(ListOfStacks)
 {
   BOOST_CHECK(utils::parseStacks("").empty());
@@ -196,7 +235,8 @@ BOOST_AUTO_TEST_CASE(ListOfStacks)
 
 /// dE/dx of the reconstruction, with a row without cluster in the OROC1, where the track has no cluster at all
 /// \param isExcluded cluster in the excluded GEM stack
-o2::gpu::GPUdEdxInfo getdEdxGPU(const CalibdEdxContainer& calib, const bool isExcluded, const bool usePadWeights)
+/// \param hasGapExcluded with a second row without cluster in the excluded GEM stack
+o2::gpu::GPUdEdxInfo getdEdxGPU(const CalibdEdxContainer& calib, const bool isExcluded, const bool usePadWeights, const bool hasGapExcluded = false)
 {
   constexpr int FirstRowOROC1 = 63;
   o2::gpu::GPUCalibObjectsConst objects{};
@@ -206,9 +246,12 @@ o2::gpu::GPUdEdxInfo getdEdxGPU(const CalibdEdxContainer& calib, const bool isEx
   param.rec.tpc.dEdxUsePadWeights = usePadWeights;
   o2::gpu::GPUdEdx dEdx;
   dEdx.clear();
-  dEdx.fillSubThreshold(FirstRowOROC1);
+  dEdx.fillSubThreshold(FirstRowOROC1, 0, objects, usePadWeights);
   for (int row = FirstRowOROC1 - 1; row > 40; --row) {
-    dEdx.fillCluster(100.f, 50.f, row, isExcluded ? 1 : 0, 0.f, 0.3f, objects, 50.f, 0.5f * Geo::NPads(row), 0.f, usePadWeights);
+    dEdx.fillCluster(100.f, 50.f, row, isExcluded ? 1 : 0, 0.f, 0.3f, objects, 50.f, 0.5f * Geo::NPads(row), 0.f, usePadWeights GPUCA_DEBUG_STREAMER_CHECK(, 0, 0));
+  }
+  if (hasGapExcluded) {
+    dEdx.fillSubThreshold(40, 1, objects, usePadWeights);
   }
   o2::gpu::GPUdEdxInfo info{};
   dEdx.computedEdx(info, param);
@@ -226,7 +269,11 @@ BOOST_AUTO_TEST_CASE(RowBelowThresholdInStackWithoutCluster)
   const auto weighted = getdEdxGPU(*calib, false, true); // all pads have the same width
   BOOST_CHECK_CLOSE(weighted.dEdxTotTPC, unweighted.dEdxTotTPC, 1.f);
   BOOST_CHECK_CLOSE(weighted.dEdxMaxTPC, unweighted.dEdxMaxTPC, 1.f);
-  const auto excluded = getdEdxGPU(*calib, true, true); // no cluster with a weight
+  const auto gapExcluded = getdEdxGPU(*calib, false, true, true); // not filled in the excluded GEM stack
+  BOOST_CHECK_EQUAL(gapExcluded.NHitsSubThresholdIROC, weighted.NHitsSubThresholdIROC);
+  BOOST_CHECK_EQUAL(gapExcluded.dEdxTotTPC, weighted.dEdxTotTPC);
+  BOOST_CHECK_EQUAL(getdEdxGPU(*calib, false, false, true).NHitsSubThresholdIROC, unweighted.NHitsSubThresholdIROC + 1); // without weights no GEM stack is excluded
+  const auto excluded = getdEdxGPU(*calib, true, true);                                                                  // no cluster with a weight
   BOOST_CHECK_EQUAL(excluded.dEdxTotTPC, 0.f);
   BOOST_CHECK_EQUAL(excluded.dEdxMaxTPC, 0.f);
 }

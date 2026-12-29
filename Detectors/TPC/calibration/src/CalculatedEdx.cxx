@@ -575,6 +575,9 @@ void CalculatedEdx::gatherRow(o2::tpc::TrackTPC& track, const RowGroup& group, c
         row.missingClusterGapDeadOrEdge = true;
         break;
       }
+      if (mHasPadWeights && !(getCalib().getPadWeight(sectorIndex, missingRow, missingPadClamped) > 0.f)) {
+        ++row.missingClustersExcluded[static_cast<int>(CRU(Sector(sectorIndex), missingRegion).gemStack())];
+      }
     }
   }
 
@@ -819,8 +822,9 @@ void CalculatedEdx::calculatedEdxFromRowData(const dEdxSettings& settings, size_
 
       if (fillGap) {
         for (int roc = 0; roc < 4; roc++) {
-          nClsSubThreshROC[roc] += row.missingClustersStack[roc];
-          nClsROC[roc] += row.missingClustersStack[roc];
+          const int nMissing = row.missingClustersStack[roc] - (usePadWeights ? row.missingClustersExcluded[roc] : 0); // not in an excluded GEM stack
+          nClsSubThreshROC[roc] += nMissing;
+          nClsROC[roc] += nMissing;
         }
         fillGap = false; // once per row
       }
@@ -1145,10 +1149,11 @@ void CalculatedEdx::calculateWeightedMeans(const std::array<std::vector<Weighted
     // the charge of the clusters without track is relative to the corrected mean charge of the track, so the correction is iterated
     const auto& param = dEdxOverlapParam::Instance();
     float mean = 0.f; // first without correction of the charge
-    for (int iteration = 0; iteration <= param.iterations; ++iteration) {
+    const int nIterations = std::max(0, param.iterations);
+    for (int iteration = 0; iteration <= nIterations; ++iteration) {
       fill([&param, usePadWeights, mean, iteration](const WeightedSample& sample) {
         const float corr = iteration > 0 ? 1.f + sample.overlap.getExtraCharge(sample.chargeTot, mean, param) : 1.f;
-        return WeightedCharge{sample.chargeTot / corr, (usePadWeights ? sample.padWeight : 1.f) * sample.overlap.weight / (corr * corr)}; }, settings.maxSubthresholdChargeTot, param.weightSubThreshold, iteration == param.iterations);
+        return WeightedCharge{sample.chargeTot / corr, (usePadWeights ? sample.padWeight : 1.f) * sample.overlap.weight / (corr * corr)}; }, settings.maxSubthresholdChargeTot, param.weightSubThreshold, iteration == nIterations);
       mean = getWeightedTruncMean(charges[4], settings.low, settings.high);
     }
     output.dEdxTotTPC = mean;
@@ -1172,6 +1177,17 @@ bool CalculatedEdx::checkOverlaps(const std::vector<dEdxSettings>& settingsList,
     }
   }
   return false;
+}
+
+void CalculatedEdx::setGainMapResidual(const std::unordered_map<std::string, o2::tpc::CalDet<float>>& residualMaps)
+{
+  if (const auto gainMap = residualMaps.find("GainMap"); gainMap != residualMaps.end()) {
+    mCalibCont.setGainMapResidual(gainMap->second);
+  } else {
+    LOGP(error, "No residual gain map in the calibration object, no residual gain is applied");
+    mCalibCont.setDefaultResidualGainMap();
+  }
+  setPadWeights(residualMaps);
 }
 
 void CalculatedEdx::setPadWeights(const std::unordered_map<std::string, o2::tpc::CalDet<float>>& residualMaps)
@@ -1276,8 +1292,7 @@ void CalculatedEdx::loadCalibsFromCCDB(long runNumberOrTimeStamp, const bool isM
   const float minGain = 0;
   const float maxGain = 2;
   mCalibCont.setGainMap(*gainMap, minGain, maxGain);
-  mCalibCont.setGainMapResidual(gainMapResidual.at("GainMap"));
-  setPadWeights(gainMapResidual);
+  setGainMapResidual(gainMapResidual);
 
   // set the residual dEdx correction
   o2::tpc::CalibdEdxCorrection* residualObj = isMC ? cm.getForTimeStamp<o2::tpc::CalibdEdxCorrection>(o2::tpc::CDBTypeMap.at(o2::tpc::CDBType::CalTimeGainMC), tRun) : cm.getForTimeStamp<o2::tpc::CalibdEdxCorrection>(o2::tpc::CDBTypeMap.at(o2::tpc::CDBType::CalTimeGain), tRun);
@@ -1474,8 +1489,11 @@ void CalculatedEdx::setGainMapResidualFromFile(const char* folder, const char* f
   if (!gainMapResidualFile->IsZombie()) {
     LOGP(info, "Using file: {}", gainMapResidualFile->GetName());
     std::unordered_map<std::string, o2::tpc::CalDet<float>>* gainMapResidual = (std::unordered_map<std::string, o2::tpc::CalDet<float>>*)gainMapResidualFile->Get(object);
-    mCalibCont.setGainMapResidual(gainMapResidual->at("GainMap"));
-    setPadWeights(*gainMapResidual);
+    if (!gainMapResidual) {
+      LOGP(error, "No object {} in {}", object, gainMapResidualFile->GetName());
+      return;
+    }
+    setGainMapResidual(*gainMapResidual);
   }
 }
 

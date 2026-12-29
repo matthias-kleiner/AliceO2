@@ -36,7 +36,7 @@ class GPUdEdx
   // The driver must call clear(), fill clusters row by row outside-in, then run computedEdx() to get the result
   GPUd() void clear();
   GPUd() void fillCluster(float qtot, float qmax, int32_t padRow, uint8_t sector, float trackSnp, float trackTgl, const GPUCalibObjectsConst& calib, float z, float pad, float relTime, bool usePadWeights GPUCA_DEBUG_STREAMER_CHECK(, int32_t iTrk, uint8_t flags));
-  GPUd() void fillSubThreshold(int32_t padRow);
+  GPUd() void fillSubThreshold(int32_t padRow, uint8_t sector, const GPUCalibObjectsConst& calib, bool usePadWeights);
   GPUd() void computedEdx(GPUdEdxInfo& output, const GPUParam& param);
 
   static GPUglobalconstexpr() size_t MAX_NCL = GPUTPCGeometry::NROWS;
@@ -186,8 +186,11 @@ GPUdnii() void GPUdEdx::fillCluster(float qtot, float qmax, int32_t padRow, uint
   })
 }
 
-GPUdi() void GPUdEdx::fillSubThreshold(int32_t padRow)
+GPUdi() void GPUdEdx::fillSubThreshold(int32_t padRow, uint8_t sector, const GPUCalibObjectsConst& calib, bool usePadWeights)
 {
+  if (usePadWeights && !(calib.dEdxCalibContainer->getPadWeight(sector, padRow, GPUTPCGeometry::NPads(padRow) / 2) > 0.f)) { // excluded GEM stack
+    return;
+  }
   const int32_t roc = GPUTPCGeometry::GetROC(padRow);
   checkSubThresh(roc);
   mNSubThresh++;

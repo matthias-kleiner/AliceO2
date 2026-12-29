@@ -447,13 +447,14 @@ class CalculatedEdx
     GEMstack stack;
     int stackNumber;
     StackID stackID;
-    bool propagationFailed;                    ///< true if refit/propagation to this row failed, or the resulting track param is NaN, and no fallback recovered it either
-    bool refitFellBack;                        ///< true if setRefit() mode's refit of this track failed and the row's track state came from propagating the original track
-    int missingClusters;                       ///< number of skipped rows since the previous entry in rowData (i.e. rowIndex - previous rowIndex - 1); same for every settings entry since rowOrder does not depend on the settings
-    std::array<int, 4> missingClustersStack{}; ///< missingClusters per GEM stack of the skipped rows
-    bool sameSectorAsPrevRow;                  ///< true if this row's sector equals the previous entry in rowData's sector
-    bool isMissingClusterGapTaken = false;     ///< another cluster is at the place of the track in the skipped row(s) (ClusterOverlap::isGapTaken); only used with CorrectionFlags::Overlaps
-    bool missingClusterGapDeadOrEdge;          ///< true if any of the missingClusters skipped row(s) would land on a dead channel or off the padrow edge, or the gap crosses the central electrode
+    bool propagationFailed;                       ///< true if refit/propagation to this row failed, or the resulting track param is NaN, and no fallback recovered it either
+    bool refitFellBack;                           ///< true if setRefit() mode's refit of this track failed and the row's track state came from propagating the original track
+    int missingClusters;                          ///< number of skipped rows since the previous entry in rowData (i.e. rowIndex - previous rowIndex - 1); same for every settings entry since rowOrder does not depend on the settings
+    std::array<int, 4> missingClustersStack{};    ///< missingClusters per GEM stack of the skipped rows
+    std::array<int, 4> missingClustersExcluded{}; ///< the ones of missingClustersStack in excluded GEM stacks (weight of the pad 0)
+    bool sameSectorAsPrevRow;                     ///< true if this row's sector equals the previous entry in rowData's sector
+    bool isMissingClusterGapTaken = false;        ///< another cluster is at the place of the track in the skipped row(s) (ClusterOverlap::isGapTaken); only used with CorrectionFlags::Overlaps
+    bool missingClusterGapDeadOrEdge;             ///< true if any of the missingClusters skipped row(s) would land on a dead channel or off the padrow edge, or the gap crosses the central electrode
   };
 
   /// \brief cluster of the track
@@ -568,6 +569,9 @@ class CalculatedEdx
 
   /// \return true if there is one entry per cluster; prints an error if a setting needs the overlaps and they are missing
   bool checkOverlaps(const std::vector<dEdxSettings>& settingsList, size_t nOverlaps, size_t nClusters);
+
+  /// set the residual gain map and the weights of the pads from the maps of TPC/Calib/PadGainResidual; without gain map no residual gain is applied
+  void setGainMapResidual(const std::unordered_map<std::string, o2::tpc::CalDet<float>>& residualMaps);
 
   /// set the weights of the pads from the maps of TPC/Calib/PadGainResidual, if they were asked for with setLoadPadWeights()
   void setPadWeights(const std::unordered_map<std::string, o2::tpc::CalDet<float>>& residualMaps);

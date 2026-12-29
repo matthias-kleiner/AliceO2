@@ -216,6 +216,9 @@ class CalibdEdxContainer : public o2::gpu::FlatObject
   /// setting the gain map map from a CalDet
   void setGainMapResidual(const CalDet<float>& gainMapResidual, const float minResidualGain = 0.7f, const float maxResidualGain = 1.3f);
 
+  /// no residual gain (1 for all pads)
+  void setDefaultResidualGainMap() { mGainMapResidual = o2::gpu::TPCPadGainCalib(); }
+
   /// setting the weights of the clusters in the truncated mean from the relative width of the charge per pad: 1 / width^2, normalized to 1 for the typical pad of OROC3
   /// pads without a measured width are weighted with their length
   /// \param sigmaMap CalDet containing the width of the charge per pad (SigmaMap of the residual gain map from tracks), nullptr: all pads are weighted with their length
