@@ -33,9 +33,9 @@ namespace o2::tpc
 
 /// \brief overlap of one cluster of a track with other tracks and with clusters without track
 struct ClusterOverlap {
-  float tracks = 0.f; ///< charge from other tracks / own charge
-  float free = 0.f;   ///< charge of the clusters without track inside the cluster / charge of the cluster
-  float weight = 1.f; ///< weight from the distance of the cluster to the track
+  float tracks = 0.f;      ///< charge from other tracks / own charge
+  float free = 0.f;        ///< charge of the clusters without track inside the cluster / charge of the cluster
+  float weight = 1.f;      ///< weight from the distance of the cluster to the track
   bool isGapTaken = false; ///< the track has no cluster in a row before this one (in the order of the cluster references), but there is another cluster at its place: the signal was not below threshold
 
   /// \return charge from others / own charge
@@ -74,6 +74,12 @@ class CorrectdEdxOverlaps
   /// \return overlaps of the clusters of a track, in the order of its cluster references, valid until the next call of process()
   std::span<const ClusterOverlap> getOverlaps(const size_t track) const { return {mOverlaps.data() + mFirstOverlap[track], mFirstOverlap[track + 1] - mFirstOverlap[track]}; }
 
+  /// replace qTot and the numbers of clusters of a track by the corrected ones, qMax stays
+  /// A track without corrected dE/dx gets none at all, also not as alternative one: the AOD would take the alternative, uncorrected one instead
+  /// \param keepOriginal copy the dE/dx of the tracker to getdEdxAlt()
+  /// \return true if the track has a corrected dE/dx, otherwise qTot is 0 as for tracks without dE/dx in the tracker
+  static bool setCorrecteddEdx(TrackTPC& track, const dEdxInfo& corrected, bool keepOriginal);
+
   /// \return number of pairs of tracks which are the same particle
   size_t getNSameParticle() const { return mSameParticle.size(); }
 
@@ -89,9 +95,11 @@ class CorrectdEdxOverlaps
     float time;
     float tanPhi; ///< dy/dx in the sector, 0 if the position is not interpolated
     uint32_t track;
-    int32_t cluster;  ///< index of the cluster in the row, -1: the track has no cluster in this row
-    uint32_t overlap; ///< index in mOverlaps; without cluster: of the next cluster of the track
-    bool isFurther;   ///< further cluster of the track in the same row (split cluster), the charge of the track is expected only once
+    int32_t cluster;   ///< index of the cluster in the row, -1: the track has no cluster in this row
+    uint32_t overlap;  ///< index in mOverlaps; without cluster: of the next cluster of the track
+    uint32_t crossing; ///< same for all clusters of the track in this crossing of the row (split clusters), the charge of the track is expected only once: index in mOverlaps of the first one
+    /// \return true for the second and further clusters of a crossing
+    bool isFurther() const { return crossing != overlap; }
   };
 
   struct Hit {
@@ -145,7 +153,7 @@ class CorrectdEdxOverlaps
   /// tracks which have no cluster next to the cluster of another track
   void findPairs(int sector, Buffers& buffers) const;
 
-  /// keep the pairs with many of these rows
+  /// keep the pairs with many of these rows, and all pairs of the tracks which are parts of the same longer track
   void selectSameParticle(std::vector<Buffers>& buffers);
 
   /// key of a pair of tracks, the same for both orders

@@ -41,6 +41,7 @@ struct Event {
     int row;
     float pad;
     float time;
+    int sameAs = -1; // index of the point with the cluster, if the cluster is shared with another track
   };
 
   static float getPad(const int row, const float y) { return y / o2::gpu::GPUTPCGeometry::PadWidth(row) + 0.5f * (o2::gpu::GPUTPCGeometry::NPads(row) - 1); }
@@ -60,12 +61,14 @@ struct Event {
 
   void build()
   {
-    std::vector<int> order(points.size());
-    for (size_t i = 0; i < order.size(); ++i) {
-      order[i] = i;
+    std::vector<int> order; // points with an own cluster
+    for (size_t i = 0; i < points.size(); ++i) {
+      if (points[i].sameAs < 0) {
+        order.push_back(i);
+      }
     }
     std::stable_sort(order.begin(), order.end(), [this](const int a, const int b) { return points[a].row < points[b].row; });
-    clusters.resize(points.size());
+    clusters.resize(order.size());
     std::vector<uint32_t> indexInRow(points.size());
     for (size_t i = 0; i < order.size(); ++i) {
       const auto& point = points[order[i]];
@@ -77,6 +80,11 @@ struct Event {
       cluster.qTotPacked = 200;
       cluster.qMax = 60;
       indexInRow[order[i]] = access.nClusters[Sector][point.row]++;
+    }
+    for (size_t i = 0; i < points.size(); ++i) {
+      if (points[i].sameAs >= 0) {
+        indexInRow[i] = indexInRow[points[i].sameAs];
+      }
     }
     access.clustersLinear = clusters.data();
     access.setOffsetPtrs();
@@ -116,6 +124,38 @@ struct Event {
 };
 
 const auto always = [](int) { return true; };
+
+BOOST_AUTO_TEST_CASE(TrackWithoutCorrecteddEdx)
+{
+  dEdxInfo original{};
+  original.dEdxTotTPC = 50.f;
+  original.dEdxMaxTPC = 45.f;
+  dEdxInfo alternative{};
+  alternative.dEdxTotTPC = 48.f;
+  // as in the AOD: the alternative one if there is no other
+  const auto getAOD = [](const TrackTPC& track) { return track.getdEdx().dEdxTotTPC > 0 ? track.getdEdx().dEdxTotTPC : track.getdEdxAlt().dEdxTotTPC; };
+  for (const bool keepOriginal : {false, true}) {
+    for (const float value : {0.f, -1.f, 1.e10f}) { // no corrected dE/dx
+      TrackTPC track;
+      track.setdEdx(original);
+      track.setdEdxAlt(alternative);
+      dEdxInfo corrected{};
+      corrected.dEdxTotTPC = value;
+      BOOST_CHECK(!CorrectdEdxOverlaps::setCorrecteddEdx(track, corrected, keepOriginal));
+      BOOST_CHECK_EQUAL(track.getdEdx().dEdxTotTPC, 0.f);
+      BOOST_CHECK_EQUAL(getAOD(track), 0.f);
+    }
+    TrackTPC track;
+    track.setdEdx(original);
+    track.setdEdxAlt(alternative);
+    dEdxInfo corrected{};
+    corrected.dEdxTotTPC = 40.f;
+    BOOST_CHECK(CorrectdEdxOverlaps::setCorrecteddEdx(track, corrected, keepOriginal));
+    BOOST_CHECK_EQUAL(getAOD(track), 40.f);
+    BOOST_CHECK_EQUAL(track.getdEdx().dEdxMaxTPC, 45.f);
+    BOOST_CHECK_EQUAL(track.getdEdxAlt().dEdxTotTPC, keepOriginal ? 50.f : 48.f);
+  }
+}
 
 BOOST_AUTO_TEST_CASE(ClusterInTheGap)
 {
@@ -275,9 +315,49 @@ BOOST_AUTO_TEST_CASE(TwoCopiesOnCompleteTrack)
   event.addTrack(1.1f, 1000.f, isFound);
   event.addTrack(1.1f, 1000.f, isFound); // at the same place: both are the same particle as the complete track
   event.build();
-  BOOST_CHECK_EQUAL(event.overlaps.getNSameParticle(), 2);
-  for (const auto& overlap : event.overlaps.getOverlaps(0)) {
-    BOOST_CHECK_EQUAL(overlap.tracks, 0.f);
+  BOOST_CHECK_EQUAL(event.overlaps.getNSameParticle(), 3); // the two short ones belong together as well
+  for (int track = 0; track < 3; ++track) {
+    for (const auto& overlap : event.overlaps.getOverlaps(track)) {
+      BOOST_CHECK_EQUAL(overlap.tracks, 0.f);
+    }
+  }
+}
+
+BOOST_AUTO_TEST_CASE(CopiesCountOnceForNeighbour)
+{
+  auto getCharges = [](const int nCopies) {
+    Event event;
+    event.addTrack(1.7f, 1000.f, always);
+    event.addTrack(1.f, 1000.f, always);
+    for (int i = 0; i < nCopies; ++i) {
+      event.addTrack(1.f, 1000.f, [](int row) { return row >= 20 && row < 40 && row % 2 == 0; }); // the same pads and time bins: the sharing of the charge does not change
+    }
+    event.build();
+    std::vector<float> charges;
+    for (const auto& overlap : event.overlaps.getOverlaps(0)) {
+      charges.push_back(overlap.tracks);
+    }
+    return charges;
+  };
+  const auto single = getCharges(0);
+  BOOST_CHECK_GT(single[30], 0.f);
+  for (const int nCopies : {1, 2}) {
+    const auto charges = getCharges(nCopies);
+    BOOST_CHECK_EQUAL_COLLECTIONS(charges.begin(), charges.end(), single.begin(), single.end());
+  }
+}
+
+BOOST_AUTO_TEST_CASE(NeighboursOfShortTrackAreNotTheSame)
+{
+  // a short track on top of two different tracks: it does not make them the same particle
+  Event event;
+  const auto isFound = [](int row) { return row >= 20 && row < 40; };
+  event.addTrack(1.f, 1000.f, always);
+  event.addTrack(1.3f, 1000.f, always);
+  event.addTrack(1.15f, 1000.f, [isFound](int row) { return isFound(row) && row % 2 == 0; });
+  event.build();
+  for (int track = 0; track < 2; ++track) {
+    BOOST_CHECK_GT(event.overlaps.getOverlaps(track)[Event::NRows - 1 - 30].tracks, 0.f);
   }
 }
 
@@ -301,6 +381,34 @@ BOOST_AUTO_TEST_CASE(SplitClusterOfNeighbour)
   const float charge = getCharge(false);
   BOOST_CHECK_GT(charge, 0.f);
   BOOST_CHECK_EQUAL(getCharge(true), charge);
+}
+
+BOOST_AUTO_TEST_CASE(SharedClusterOfSplitNeighbour)
+{
+  constexpr int Row = 30;
+  constexpr float Distance = 0.7f; // [cm]
+  auto getCharge = [](const bool hasShared, const bool isSharedFirst) {
+    Event event;
+    event.addTrack(1.f, 1000.f, always);
+    for (int row = Event::NRows - 1; row >= 0; --row) {
+      const Event::Point own{1, row, Event::getPad(row, 1.f + Distance), 1000.f};
+      const int index = Event::NRows - 1 - row; // point of the first track in this row
+      const Event::Point shared{1, row, event.points[index].pad, event.points[index].time, index};
+      if (row == Row && hasShared && isSharedFirst) {
+        event.points.push_back(shared);
+      }
+      event.points.push_back(own);
+      if (row == Row && hasShared && !isSharedFirst) {
+        event.points.push_back(shared);
+      }
+    }
+    event.nTracks = 2;
+    event.build();
+    return event.overlaps.getOverlaps(0)[Event::NRows - 1 - Row].tracks;
+  };
+  const float charge = getCharge(true, true);
+  BOOST_CHECK_GT(charge, getCharge(false, false)); // a part of the neighbour is in the shared cluster
+  BOOST_CHECK_CLOSE(getCharge(true, false), charge, 0.1);
 }
 
 BOOST_AUTO_TEST_CASE(RowsCountOnceForSameParticle)
@@ -341,6 +449,25 @@ BOOST_AUTO_TEST_CASE(TurningTrack)
     }
   }
   BOOST_CHECK_EQUAL(event.overlaps.getOverlaps(0)[2].weight, 1.f);
+}
+
+BOOST_AUTO_TEST_CASE(TurningTrackWithMissingRows)
+{
+  // both legs of the turning track cross the 4 missing rows at the same place: 4 rows, not 8
+  constexpr int First = 33;
+  constexpr int Last = 20;
+  auto isFound = [](const int row) { return row % 2 == 0 || row < 25 || row > 31; };
+  Event event;
+  for (int i = -(First - Last); i <= First - Last; ++i) {
+    const int row = Last + std::abs(i);
+    if (isFound(row)) {
+      event.points.push_back({0, row, Event::getPad(row, 0.f), 1000.f});
+    }
+  }
+  event.nTracks = 1;
+  event.addTrack(0.f, 1000.f, always);
+  event.build();
+  BOOST_CHECK_EQUAL(event.overlaps.getNSameParticle(), 0);
 }
 
 } // namespace o2::tpc

@@ -120,10 +120,7 @@ class CorrectdEdxOverlapsDevice : public Task
           calculator.calculatedEdxMultipleSettings(track, corrected, occupancy, settings, nullptr, mOverlaps.getOverlaps(i));
           tracksOut[i] = tracksIn[i];
           const auto& original = tracksIn[i].getdEdx();
-          const bool failed = replaceTot(tracksOut[i], corrected[0]);
-          if (mConfig.keepOriginaldEdx) {
-            tracksOut[i].setdEdxAlt(original);
-          }
+          const bool failed = !CorrectdEdxOverlaps::setCorrecteddEdx(tracksOut[i], corrected[0], mConfig.keepOriginaldEdx);
           if (original.dEdxTotTPC > 0.f) {
             ++nWith;
             nFail += failed;
@@ -159,10 +156,16 @@ class CorrectdEdxOverlapsDevice : public Task
       mCalib.setGainMap(*static_cast<const CalDet<float>*>(obj), 0.f, 2.f);
     } else if (matcher == ConcreteDataMatcher(gDataOriginTPC, "PADGAINRESIDUAL", 0)) {
       const auto& maps = *static_cast<const Maps*>(obj);
-      mCalib.setGainMapResidual(maps.at("GainMap"));
+      const auto gainMap = maps.find("GainMap");
+      if (gainMap != maps.end()) {
+        mCalib.setGainMapResidual(gainMap->second);
+      } else {
+        LOGP(error, "No residual gain map in the calibration object, no residual gain is applied");
+        mCalib.setDefaultResidualGainMap();
+      }
       if (mConfig.usePadWeights) {
         const auto sigmaMap = maps.find("SigmaMap");
-        mCalib.setPadWeights(sigmaMap != maps.end() ? &sigmaMap->second : nullptr, &maps.at("GainMap"), mConfig.excludedStacks);
+        mCalib.setPadWeights(sigmaMap != maps.end() ? &sigmaMap->second : nullptr, gainMap != maps.end() ? &gainMap->second : nullptr, mConfig.excludedStacks);
       }
     } else if (matcher == ConcreteDataMatcher(gDataOriginTPC, "PADTHRESHOLD", 0)) {
       mCalib.setZeroSupresssionThreshold(static_cast<const Maps*>(obj)->at("ThresholdMap"));
@@ -203,27 +206,6 @@ class CorrectdEdxOverlapsDevice : public Task
     if (mDeadMapCreator.useSource(SourcesDeadMap::FEEConfig)) {
       pc.inputs().get<FEEConfig*>("tpcruninfo");
     }
-  }
-
-  /// replace qTot and the numbers of clusters, qMax stays
-  /// \return true if the track has no corrected dE/dx, qTot is 0 then as for tracks without dE/dx in the tracker
-  static bool replaceTot(TrackTPC& track, const dEdxInfo& corrected)
-  {
-    const auto valid = [](const float dEdx) { return dEdx > 0.f && dEdx < 1.e6f ? dEdx : 0.f; };
-    auto dEdx = corrected;
-    const auto& original = track.getdEdx();
-    dEdx.dEdxTotIROC = valid(corrected.dEdxTotIROC);
-    dEdx.dEdxTotOROC1 = valid(corrected.dEdxTotOROC1);
-    dEdx.dEdxTotOROC2 = valid(corrected.dEdxTotOROC2);
-    dEdx.dEdxTotOROC3 = valid(corrected.dEdxTotOROC3);
-    dEdx.dEdxTotTPC = valid(corrected.dEdxTotTPC);
-    dEdx.dEdxMaxIROC = original.dEdxMaxIROC;
-    dEdx.dEdxMaxOROC1 = original.dEdxMaxOROC1;
-    dEdx.dEdxMaxOROC2 = original.dEdxMaxOROC2;
-    dEdx.dEdxMaxOROC3 = original.dEdxMaxOROC3;
-    dEdx.dEdxMaxTPC = original.dEdxMaxTPC;
-    track.setdEdx(dEdx);
-    return dEdx.dEdxTotTPC == 0.f;
   }
 
   std::shared_ptr<o2::base::GRPGeomRequest> mGRPGeomRequest;

@@ -32,7 +32,7 @@ namespace
 {
 constexpr int Window = 2; // the cluster finder uses the peak +- 2 pads and time bins (InnerNeighbors and OuterNeighbors in CfConsts.h)
 constexpr int NWindow = 2 * Window + 1;
-constexpr int Margin = 2 * Window; // of the map of the peaks
+constexpr int Margin = 2 * Window;      // of the map of the peaks
 constexpr int NAround = 2 * Margin + 1; // pads and time bins around a peak which matter for its share of the charge
 
 using Pulse = std::array<float, NWindow>;
@@ -152,6 +152,31 @@ void CorrectdEdxOverlaps::forSectors(std::vector<Buffers>& buffers, Function&& f
   }
 }
 
+bool CorrectdEdxOverlaps::setCorrecteddEdx(TrackTPC& track, const dEdxInfo& corrected, const bool keepOriginal)
+{
+  const auto valid = [](const float dEdx) { return dEdx > 0.f && dEdx < 1.e6f ? dEdx : 0.f; };
+  const auto original = track.getdEdx();
+  auto dEdx = corrected;
+  dEdx.dEdxTotIROC = valid(corrected.dEdxTotIROC);
+  dEdx.dEdxTotOROC1 = valid(corrected.dEdxTotOROC1);
+  dEdx.dEdxTotOROC2 = valid(corrected.dEdxTotOROC2);
+  dEdx.dEdxTotOROC3 = valid(corrected.dEdxTotOROC3);
+  dEdx.dEdxTotTPC = valid(corrected.dEdxTotTPC);
+  dEdx.dEdxMaxIROC = original.dEdxMaxIROC;
+  dEdx.dEdxMaxOROC1 = original.dEdxMaxOROC1;
+  dEdx.dEdxMaxOROC2 = original.dEdxMaxOROC2;
+  dEdx.dEdxMaxOROC3 = original.dEdxMaxOROC3;
+  dEdx.dEdxMaxTPC = original.dEdxMaxTPC;
+  track.setdEdx(dEdx);
+  const bool hasdEdx = dEdx.dEdxTotTPC > 0.f;
+  if (!hasdEdx) {
+    track.setdEdxAlt(dEdxInfo{});
+  } else if (keepOriginal) {
+    track.setdEdxAlt(original);
+  }
+  return hasdEdx;
+}
+
 CorrectdEdxOverlaps::PulseWidth CorrectdEdxOverlaps::getPulseWidth() const
 {
   const auto& gas = ParameterGas::Instance();
@@ -241,6 +266,7 @@ void CorrectdEdxOverlaps::fillPoints(const int sector, Buffers& buffers)
         hits[k].time = cluster.getTime();
       }
     }
+    uint32_t crossing = 0;
     for (int k = 0; k < nHits; ++k) {
       const auto& hit = hits[k];
       if (hit.sector != sector) {
@@ -259,8 +285,10 @@ void CorrectdEdxOverlaps::fillPoints(const int sector, Buffers& buffers)
       const bool hasAfter = after < nHits && hits[after].sector == sector && std::abs(hits[after].row - hit.row) <= param.maxGap;
       const float x = Geo::Row2X(hit.row);
       const uint32_t overlap = mFirstOverlap[iTrack] + k;
-      const bool isFurther = k > 0 && hits[k - 1].row == hit.row && hits[k - 1].sector == sector;
-      RowPoint point{toPad(hit.row, hit.y), hit.time, 0.f, iTrack, hit.index, overlap, isFurther};
+      if (k == 0 || hits[k - 1].row != hit.row || hits[k - 1].sector != sector) {
+        crossing = overlap;
+      }
+      RowPoint point{toPad(hit.row, hit.y), hit.time, 0.f, iTrack, hit.index, overlap, crossing};
       if (hasBefore && hasAfter && hits[before].row != hits[after].row) { // same row: the track turns around here, no interpolation
         const float xBefore = Geo::Row2X(hits[before].row);
         const float xAfter = Geo::Row2X(hits[after].row);
@@ -283,7 +311,7 @@ void CorrectdEdxOverlaps::fillPoints(const int sector, Buffers& buffers)
         const int direction = hits[after].row > hit.row ? 1 : -1;
         for (int row = hit.row + direction; row != hits[after].row; row += direction) {
           const float fraction = (Geo::Row2X(row) - x) / (xAfter - x);
-          buffers.points[row].push_back({toPad(row, hit.y + fraction * (hits[after].y - hit.y)), hit.time + fraction * (hits[after].time - hit.time), tanPhi, iTrack, -1, mFirstOverlap[iTrack] + after, false});
+          buffers.points[row].push_back({toPad(row, hit.y + fraction * (hits[after].y - hit.y)), hit.time + fraction * (hits[after].time - hit.time), tanPhi, iTrack, -1, mFirstOverlap[iTrack] + after, mFirstOverlap[iTrack] + after});
         }
       }
     }
@@ -332,9 +360,10 @@ void CorrectdEdxOverlaps::findPairs(const int sector, Buffers& buffers) const
   const auto& param = dEdxOverlapParam::Instance();
   for (int row = 0; row < Geo::NROWS; ++row) {
     const auto& points = buffers.points[row];
+    const auto firstPair = buffers.pairs.size();
     for (size_t i = 0; i < points.size(); ++i) {
       const auto& own = points[i];
-      if (own.cluster < 0 || own.isFurther) { // every row counts once
+      if (own.cluster < 0 || own.isFurther()) {
         continue;
       }
       const auto& cluster = mClusters->clusters[sector][row][own.cluster];
@@ -360,6 +389,9 @@ void CorrectdEdxOverlaps::findPairs(const int sector, Buffers& buffers) const
         buffers.pairs.emplace_back(static_cast<uint64_t>(own.track) << 32 | other);
       }
     }
+    // every row counts once, also if a turning track crosses it twice
+    std::sort(buffers.pairs.begin() + firstPair, buffers.pairs.end());
+    buffers.pairs.erase(std::unique(buffers.pairs.begin() + firstPair, buffers.pairs.end()), buffers.pairs.end());
   }
 }
 
@@ -374,15 +406,24 @@ void CorrectdEdxOverlaps::selectSameParticle(std::vector<Buffers>& buffers)
   std::sort(pairs.begin(), pairs.end());
   mSameParticle.clear();
   mHasSameParticle.assign(mTracks.size(), 0);
+  std::vector<uint32_t> parts; // tracks on top of the same longer track
   for (auto first = pairs.begin(); first != pairs.end();) {
     const auto last = std::upper_bound(first, pairs.end(), *first);
     const auto nRows = std::distance(first, last);
     const auto track = static_cast<uint32_t>(*first >> 32);
     const auto other = static_cast<uint32_t>(*first);
+    if (first == pairs.begin() || static_cast<uint32_t>(*(first - 1) >> 32) != track) {
+      parts.clear();
+    }
     if (nRows > param.minRowsSame && nRows > param.minFractionSame * mTracks[other].getNClusterReferences()) {
       mSameParticle.emplace_back(getPair(track, other));
       mHasSameParticle[track] = 1;
       mHasSameParticle[other] = 1;
+      // they belong together as well. Not the other way round: two longer tracks with the same short one can be different particles
+      for (const auto part : parts) {
+        mSameParticle.emplace_back(getPair(part, other));
+      }
+      parts.emplace_back(other);
     }
     first = last;
   }
@@ -480,10 +521,29 @@ void CorrectdEdxOverlaps::calculateRow(const int sector, const int row, Buffers&
     const float clusterPad = cluster.getPad();
     nearTracks.clear();
     nearFree.clear();
-    forNeighbours(points, i, param.windowTime, [&](const RowPoint& other) {
-      if (other.track != own.track && !other.isFurther && std::abs(other.pad - clusterPad) <= param.windowPad && !isSameParticle(own.track, other.track)) {
-        nearTracks.emplace_back(&other);
+    // is a point better than another one of the same particle? In this order: in the cluster itself, with an own cluster, the longer track
+    auto isBetter = [this, &own](const RowPoint& a, const RowPoint& b) {
+      auto getRank = [&own](const RowPoint& point) { return point.cluster == own.cluster ? 2 : (point.cluster >= 0 ? 1 : 0); };
+      auto getLength = [this](const RowPoint& point) { return mFirstOverlap[point.track + 1] - mFirstOverlap[point.track]; };
+      if (getRank(a) != getRank(b)) {
+        return getRank(a) > getRank(b);
       }
+      return getLength(a) != getLength(b) ? getLength(a) > getLength(b) : a.track < b.track;
+    };
+    forNeighbours(points, i, param.windowTime, [&](const RowPoint& other) {
+      if (other.track == own.track || std::abs(other.pad - clusterPad) > param.windowPad || (other.isFurther() && other.cluster != own.cluster) || isSameParticle(own.track, other.track)) {
+        return;
+      }
+      for (auto& near : nearTracks) { // every particle counts once, also with split clusters or several tracks
+        const bool isSame = near->track == other.track ? near->crossing == other.crossing : (std::abs(near->pad - other.pad) < param.maxDistancePadSame && std::abs(near->time - other.time) < param.maxDistanceTimeSame && isSameParticle(near->track, other.track));
+        if (isSame) {
+          if (isBetter(other, *near)) {
+            near = &other;
+          }
+          return;
+        }
+      }
+      nearTracks.emplace_back(&other);
     });
     while (firstFree < freeClusters.size() && freeClusters[firstFree].first < own.time - param.windowTime) {
       ++firstFree;
