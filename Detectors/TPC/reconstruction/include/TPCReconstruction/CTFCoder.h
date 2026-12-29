@@ -24,8 +24,10 @@
 #include <type_traits>
 #include <typeinfo>
 #include <vector>
+#include <gsl/span>
 #include "DataFormatsTPC/CTF.h"
 #include "DataFormatsTPC/CompressedClusters.h"
+#include "DataFormatsTPC/ZeroSuppression.h"
 #include "DetectorsCommonDataFormats/DetID.h"
 #include "DetectorsBase/CTFCoderBase.h"
 #include "rANS/iterator.h"
@@ -57,6 +59,31 @@ struct TriggerInfo {
     deltaOrbit.resize(s);
     deltaBC.resize(s);
     triggerType.resize(s);
+  }
+
+  /// fill with the trigger words in the form in which they are stored in the CTF, the inverse is done in CTFCoder::decode():
+  /// the orbit is the difference to the trigger before. The BC of the first trigger in an orbit is stored as it is, the following
+  /// ones as difference to the trigger before
+  void fill(gsl::span<const TriggerInfoDLBZS> triggers)
+  {
+    clear();
+    uint32_t prevOrbit = 0;
+    uint16_t prevBC = 0;
+    for (const auto& trig : triggers) {
+      for (int it = 0; it < TriggerWordDLBZS::MaxTriggerEntries && trig.triggerWord.isValid(it); it++) {
+        const bool isFirst = triggerType.empty();
+        if (isFirst) {
+          firstOrbit = prevOrbit = trig.orbit;
+        }
+        const uint16_t bc = trig.triggerWord.getTriggerBC(it);
+        const bool isNewOrbit = isFirst || (trig.orbit != prevOrbit);
+        deltaOrbit.push_back(trig.orbit - prevOrbit);
+        deltaBC.push_back(isNewOrbit ? bc : bc - prevBC);
+        triggerType.push_back(trig.triggerWord.getTriggerType(it));
+        prevOrbit = trig.orbit;
+        prevBC = bc;
+      }
+    }
   }
 };
 

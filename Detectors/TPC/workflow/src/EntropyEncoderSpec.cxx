@@ -104,9 +104,11 @@ void EntropyEncoderSpec::run(ProcessingContext& pc)
 
   CompressedClusters clusters;
   static o2::tpc::detail::TriggerInfo trigComp;
-  auto setEmpty = [&clusters]() { // message without content, sent by the entropy decoder for a TF without TPC data: write an empty CTF, otherwise the TF would be incomplete
+  std::vector<unsigned int> emptyRows;
+  auto setEmpty = [&clusters, &emptyRows]() { // message without content, sent by the entropy decoder for a TF without TPC data: write an empty CTF, otherwise the TF would be incomplete
     LOG(info) << "no TPC clusters in this TF";
-    clusters.nSliceRows = 0; // there is no array with the number of clusters per row
+    emptyRows.resize(clusters.nSliceRows); // the decompressor needs the number of clusters of all rows
+    clusters.nSliceRowClusters = emptyRows.data();
   };
 
   if (mFromFile) {
@@ -132,47 +134,13 @@ void EntropyEncoderSpec::run(ProcessingContext& pc)
   CompressedClusters clustersFiltered = clusters;
   std::vector<std::pair<std::vector<unsigned int>, std::vector<unsigned short>>> tmpBuffer;
 
-  // prepare trigger info
-  trigComp.clear();
-  for (const auto& trig : triggers) {
-    for (int it = 0; it < o2::tpc::TriggerWordDLBZS::MaxTriggerEntries; it++) {
-      if (trig.triggerWord.isValid(it)) {
-        trigComp.deltaOrbit.push_back(trig.orbit);
-        trigComp.deltaBC.push_back(trig.triggerWord.getTriggerBC(it));
-        trigComp.triggerType.push_back(trig.triggerWord.getTriggerType(it));
-      } else {
-        break;
-      }
-    }
-  }
+  trigComp.fill(triggers);
 
   if (mSelIR) {
     mCTFCoder.setSelectedIRFrames(pc.inputs().get<gsl::span<o2::dataformats::IRFrame>>("selIRFrames"));
     auto chkFunc = [&](const o2::InteractionRecord& chkVal, float chkExt) { return mCTFCoder.getIRFramesSelector().check(o2::dataformats::IRFrame(chkVal, chkVal + 1), chkExt, 0) < 0; };
     const auto& tinfo = pc.services().get<o2::framework::TimingInfo>();
     o2::gpu::TPCClusterDecompressionFilter::runFilter(*mParam, *mFastTransform, clusters, clustersFiltered, rejectHits, rejectTracks, rejectTrackHits, rejectTrackHitsReduced, tmpBuffer, mNThreads, tinfo.firstTForbit, chkFunc, mEtaFactor, mMaxZ);
-  }
-
-  // transform trigger info to differential form
-  uint32_t prevOrbit = -1;
-  uint16_t prevBC = -1;
-  if (trigComp.triggerType.size()) {
-    prevOrbit = trigComp.firstOrbit = trigComp.deltaOrbit[0];
-    prevBC = trigComp.deltaBC[0];
-    trigComp.deltaOrbit[0] = 0;
-    for (size_t it = 1; it < trigComp.triggerType.size(); it++) {
-      if (trigComp.deltaOrbit[it] == prevOrbit) {
-        auto bc = trigComp.deltaBC[it];
-        trigComp.deltaBC[it] -= prevBC;
-        prevBC = bc;
-        trigComp.deltaOrbit[it] = 0;
-      } else {
-        auto orb = trigComp.deltaOrbit[it];
-        trigComp.deltaOrbit[it] -= prevOrbit;
-        prevOrbit = orb;
-        prevBC = trigComp.deltaBC[it]; // the 1st BC of an orbit is stored as it is
-      }
-    }
   }
 
   auto iosize = mCTFCoder.encode(buffer, clusters, clustersFiltered, trigComp, mSelIR ? &rejectHits : nullptr, mSelIR ? &rejectTracks : nullptr, mSelIR ? &rejectTrackHits : nullptr, mSelIR ? &rejectTrackHitsReduced : nullptr);

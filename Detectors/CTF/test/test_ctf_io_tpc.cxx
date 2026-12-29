@@ -28,15 +28,16 @@
 #include <TFile.h>
 #include <TRandom.h>
 #include <TStopwatch.h>
+#include <algorithm>
 #include <cstring>
 
 using namespace o2::tpc;
 namespace boost_data = boost::unit_test::data;
 
 inline std::vector<o2::ctf::ANSHeader> ANSVersions{o2::ctf::ANSVersionCompat, o2::ctf::ANSVersion1};
-inline std::vector<bool> CombineColumns(true, false);
+inline std::vector<bool> CombineColumns{true, false};
 
-BOOST_DATA_TEST_CASE(CTFTest, boost_data::make(ANSVersions) ^ boost_data::make(CombineColumns), ansVersion, combineColumns)
+BOOST_DATA_TEST_CASE(CTFTest, boost_data::make(ANSVersions) * boost_data::make(CombineColumns), ansVersion, combineColumns)
 {
   std::vector<o2::tpc::TriggerInfoDLBZS> triggers, triggersR;
   CompressedClusters c;
@@ -53,6 +54,7 @@ BOOST_DATA_TEST_CASE(CTFTest, boost_data::make(ANSVersions) ^ boost_data::make(C
   triggers.back().orbit = 1236;
   triggers.back().triggerWord.triggerEntries[0] = (40 & 0xFFF) | ((o2::tpc::TriggerWordDLBZS::TriggerType::Cal & 0x7) << 12) | 0x8000;
   triggers.back().triggerWord.triggerEntries[1] = (60 & 0xFFF) | ((o2::tpc::TriggerWordDLBZS::TriggerType::PhT & 0x7) << 12) | 0x8000;
+  triggers.back().triggerWord.triggerEntries[2] = (90 & 0xFFF) | ((o2::tpc::TriggerWordDLBZS::TriggerType::PP & 0x7) << 12) | 0x8000;
 
   std::vector<char> bVec;
   CompressedClustersFlat* ccFlat = nullptr;
@@ -112,38 +114,7 @@ BOOST_DATA_TEST_CASE(CTFTest, boost_data::make(ANSVersions) ^ boost_data::make(C
     coder.setANSVersion(ansVersion);
     // prepare trigger info
     o2::tpc::detail::TriggerInfo trigComp;
-    for (const auto& trig : triggers) {
-      for (int it = 0; it < o2::tpc::TriggerWordDLBZS::MaxTriggerEntries; it++) {
-        if (trig.triggerWord.isValid(it)) {
-          trigComp.deltaOrbit.push_back(trig.orbit);
-          trigComp.deltaBC.push_back(trig.triggerWord.getTriggerBC(it));
-          trigComp.triggerType.push_back(trig.triggerWord.getTriggerType(it));
-        } else {
-          break;
-        }
-      }
-    }
-    // transform trigger info to differential form
-    uint32_t prevOrbit = -1;
-    uint16_t prevBC = -1;
-    if (trigComp.triggerType.size()) {
-      prevOrbit = trigComp.firstOrbit = trigComp.deltaOrbit[0];
-      prevBC = trigComp.deltaBC[0];
-      trigComp.deltaOrbit[0] = 0;
-      for (size_t it = 1; it < trigComp.triggerType.size(); it++) {
-        if (trigComp.deltaOrbit[it] == prevOrbit) {
-          auto bc = trigComp.deltaBC[it];
-          trigComp.deltaBC[it] -= prevBC;
-          prevBC = bc;
-          trigComp.deltaOrbit[it] = 0;
-        } else {
-          auto orb = trigComp.deltaOrbit[it];
-          trigComp.deltaOrbit[it] -= prevOrbit;
-          prevOrbit = orb;
-          prevBC = trigComp.deltaBC[it]; // the 1st BC of an orbit is stored as it is
-        }
-      }
-    }
+    trigComp.fill(triggers);
     coder.encode(vecIO, c, c, trigComp); // compress
   }
   sw.Stop();
@@ -186,7 +157,7 @@ BOOST_DATA_TEST_CASE(CTFTest, boost_data::make(ANSVersions) ^ boost_data::make(C
   LOG(info) << "Decompressed in " << sw.CpuTime() << " s";
   //
   // compare with original flat clusters
-  BOOST_CHECK(vecIn.size() == bVec.size());
+  BOOST_REQUIRE(vecIn.size() == bVec.size());
   const CompressedClustersCounters* countOrig = reinterpret_cast<const CompressedClustersCounters*>(bVec.data());
   const CompressedClustersCounters* countDeco = reinterpret_cast<const CompressedClustersCounters*>(vecIn.data());
   BOOST_CHECK(countOrig->nTracks == countDeco->nTracks);
@@ -198,6 +169,38 @@ BOOST_DATA_TEST_CASE(CTFTest, boost_data::make(ANSVersions) ^ boost_data::make(C
   BOOST_CHECK(countOrig->solenoidBz == countDeco->solenoidBz);
   BOOST_CHECK(countOrig->maxTimeBin == countDeco->maxTimeBin);
   BOOST_CHECK(memcmp(vecIn.data() + sizeof(o2::tpc::CompressedClustersCounters), bVec.data() + sizeof(o2::tpc::CompressedClustersCounters), bVec.size() - sizeof(o2::tpc::CompressedClustersCounters)) == 0);
-  BOOST_CHECK(triggers.size() == triggersR.size());
+  BOOST_REQUIRE(triggers.size() == triggersR.size());
   BOOST_CHECK(memcmp(triggers.data(), triggersR.data(), triggers.size() * sizeof(o2::tpc::TriggerInfoDLBZS)) == 0);
+}
+
+// TF without TPC data: no clusters and no triggers, but the number of clusters of all rows, which the decompressor needs
+BOOST_DATA_TEST_CASE(CTFTestEmpty, boost_data::make(ANSVersions) * boost_data::make(CombineColumns), ansVersion, combineColumns)
+{
+  CompressedClusters c;
+  std::vector<unsigned int> rows(c.nSliceRows);
+  c.nSliceRowClusters = rows.data();
+  std::vector<o2::ctf::BufferType> vecIO;
+  {
+    CTFCoder coder(o2::ctf::CTFCoderBase::OpType::Encoder);
+    coder.setCombineColumns(combineColumns);
+    coder.setANSVersion(ansVersion);
+    o2::tpc::detail::TriggerInfo trigComp;
+    trigComp.fill({});
+    coder.encode(vecIO, c, c, trigComp);
+  }
+  std::vector<char> vecIn;
+  std::vector<o2::tpc::TriggerInfoDLBZS> triggers;
+  {
+    CTFCoder coder(o2::ctf::CTFCoderBase::OpType::Decoder);
+    coder.setCombineColumns(true);
+    coder.decode(o2::tpc::CTF::getImage(vecIO.data()), vecIn, triggers);
+  }
+  BOOST_REQUIRE(vecIn.size() >= sizeof(CompressedClustersFlat) + rows.size() * sizeof(rows[0]));
+  const CompressedClusters decoded = *reinterpret_cast<const CompressedClustersFlat*>(vecIn.data());
+  BOOST_CHECK_EQUAL(decoded.nTracks, 0);
+  BOOST_CHECK_EQUAL(decoded.nAttachedClusters, 0);
+  BOOST_CHECK_EQUAL(decoded.nUnattachedClusters, 0);
+  BOOST_REQUIRE_EQUAL(decoded.nSliceRows, rows.size());
+  BOOST_CHECK(std::all_of(decoded.nSliceRowClusters, decoded.nSliceRowClusters + decoded.nSliceRows, [](unsigned int n) { return n == 0; }));
+  BOOST_CHECK(triggers.empty());
 }
