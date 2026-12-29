@@ -473,6 +473,7 @@ void CalculatedEdx::gatherRow(o2::tpc::TrackTPC& track, const RowGroup& group, c
     auto& frag = mTrackData.fragments.emplace_back(getFragment(*input.cl, sectorIndex, rowIndex, input.isShared));
     if (!overlaps.empty()) {
       frag.overlap = overlaps[iCl];
+      row.isMissingClusterGapTaken |= frag.overlap.isGapTaken;
     }
     mTrackData.clusterIndices.emplace_back(iCl);
   }
@@ -644,8 +645,9 @@ void CalculatedEdx::calculatedEdxFromRowData(const dEdxSettings& settings, size_
     // ExcludeSamePadRowCl: true whenever the row-group HAD >1 raw fragment, regardless of whether this settings entry actually merged them
     const bool isCombined = fragments.size() > 1;
 
-    // missing clusters before this row: filled as in the reconstruction (GPUTPCGMTrackParam) only within a sector, and only if a cluster of this row is accepted
-    bool fillGap = (row.missingClusters > 0) && (row.missingClusters <= mMaxMissingCl) && !row.missingClusterGapDeadOrEdge && (static_cast<int>(iRowData) >= edgeRowCut) && row.sameSectorAsPrevRow;
+    // missing clusters before this row: filled as in the reconstruction (GPUTPCGMTrackParam) only within a sector, and only if a cluster of this row is accepted.
+    // With the overlaps not if another cluster is there: the signal was not below threshold, it is in the other cluster
+    bool fillGap = (row.missingClusters > 0) && (row.missingClusters <= mMaxMissingCl) && !row.missingClusterGapDeadOrEdge && (static_cast<int>(iRowData) >= edgeRowCut) && row.sameSectorAsPrevRow && !(useOverlaps && row.isMissingClusterGapTaken);
 
     for (const auto& entry : samples) {
       const auto* sample = &entry;
@@ -806,6 +808,7 @@ void CalculatedEdx::calculatedEdxFromRowData(const dEdxSettings& settings, size_
                          << "overlapTracks=" << sample->overlap.tracks
                          << "overlapFree=" << sample->overlap.free
                          << "overlapWeight=" << sample->overlap.weight
+                         << "gapTaken=" << static_cast<int>(row.isMissingClusterGapTaken)
                          << "inputClusterIndices=" << inputClusterIndices
                          << "\n";
       };

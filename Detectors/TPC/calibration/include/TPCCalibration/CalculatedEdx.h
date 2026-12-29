@@ -452,6 +452,7 @@ class CalculatedEdx
     int missingClusters;                       ///< number of skipped rows since the previous entry in rowData (i.e. rowIndex - previous rowIndex - 1); same for every settings entry since rowOrder does not depend on the settings
     std::array<int, 4> missingClustersStack{}; ///< missingClusters per GEM stack of the skipped rows
     bool sameSectorAsPrevRow;                  ///< true if this row's sector equals the previous entry in rowData's sector
+    bool isMissingClusterGapTaken = false;     ///< another cluster is at the place of the track in the skipped row(s) (ClusterOverlap::isGapTaken); only used with CorrectionFlags::Overlaps
     bool missingClusterGapDeadOrEdge;          ///< true if any of the missingClusters skipped row(s) would land on a dead channel or off the padrow edge, or the gap crosses the central electrode
   };
 

@@ -283,7 +283,7 @@ void CorrectdEdxOverlaps::fillPoints(const int sector, Buffers& buffers)
         const int direction = hits[after].row > hit.row ? 1 : -1;
         for (int row = hit.row + direction; row != hits[after].row; row += direction) {
           const float fraction = (Geo::Row2X(row) - x) / (xAfter - x);
-          buffers.points[row].push_back({toPad(row, hit.y + fraction * (hits[after].y - hit.y)), hit.time + fraction * (hits[after].time - hit.time), tanPhi, iTrack, -1, 0, false});
+          buffers.points[row].push_back({toPad(row, hit.y + fraction * (hits[after].y - hit.y)), hit.time + fraction * (hits[after].time - hit.time), tanPhi, iTrack, -1, mFirstOverlap[iTrack] + after, false});
         }
       }
     }
@@ -449,12 +449,31 @@ void CorrectdEdxOverlaps::calculateRow(const int sector, const int row, Buffers&
     return info.dEdx * std::sqrt((1.f + tan2) * (1.f + info.tgl * info.tgl));
   };
 
+  // is there a cluster within the window of the cluster finder around the track?
+  auto hasCluster = [&getPads, row, maxTime](const RowPoint& point) {
+    constexpr uint32_t InWindow = ((1u << NWindow) - 1) << (Margin - Window);
+    const int pad = std::lround(point.pad);
+    const int time = std::lround(point.time);
+    if (pad < 0 || pad >= static_cast<int>(Geo::NPads(row)) || time < 0 || time > maxTime + Window) { // the map ends after the last cluster
+      return false;
+    }
+    for (int i = -Window; i <= Window; ++i) {
+      if (getPads(pad, time + i) & InWindow) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   size_t firstFree = 0;
   auto& nearTracks = buffers.nearTracks;
   auto& nearFree = buffers.nearFree;
   for (size_t i = 0; i < points.size(); ++i) {
     const auto& own = points[i];
     if (own.cluster < 0) {
+      if (hasCluster(own)) {
+        mOverlaps[own.overlap].isGapTaken = true;
+      }
       continue;
     }
     const auto& cluster = clusters[own.cluster];

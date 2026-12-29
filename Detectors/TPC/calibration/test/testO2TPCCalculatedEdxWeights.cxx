@@ -96,7 +96,9 @@ BOOST_AUTO_TEST_CASE(MapOfWeights)
 }
 
 /// dE/dx of a track from the IROC of sector 0 to the excluded IROC of sector 1, with a row without cluster in sector 0
-dEdxInfo getdEdx(CalculatedEdx& calc, const int chargeExcluded)
+/// \param useOverlaps with the correction for overlapping tracks, but without overlaps
+/// \param isGapTaken another cluster is in the row without cluster
+dEdxInfo getdEdx(CalculatedEdx& calc, const int chargeExcluded, const bool useOverlaps = false, const bool isGapTaken = false)
 {
   constexpr int FirstRow = 40;
   constexpr int Boundary = 30;
@@ -127,7 +129,13 @@ dEdxInfo getdEdx(CalculatedEdx& calc, const int chargeExcluded)
   settings.clusterMask = ClusterFlags::None;
   std::vector<dEdxInfo> output;
   AverageOccupancy occupancy;
-  calc.calculatedEdxMultipleSettings(track, clusters, infos, output, occupancy, {settings});
+  std::vector<ClusterOverlap> overlaps;
+  if (useOverlaps) {
+    settings.correctionMask = settings.correctionMask | CorrectionFlags::Overlaps;
+    overlaps.resize(clusters.size());
+    overlaps[FirstRow - MissingRow].isGapTaken = isGapTaken;
+  }
+  calc.calculatedEdxMultipleSettings(track, clusters, infos, output, occupancy, {settings}, nullptr, overlaps);
   return output[0];
 }
 
@@ -149,6 +157,9 @@ BOOST_AUTO_TEST_CASE(ExcludedStackAndRowBelowThreshold)
   BOOST_CHECK_EQUAL(same.NHitsIROC, 15);
   BOOST_CHECK_EQUAL(same.NHitsSubThresholdIROC, 16);
   BOOST_CHECK_GT(same.dEdxTotTPC, 0.f);
+  // the row without cluster is only filled if there is no other cluster
+  BOOST_CHECK_EQUAL(getdEdx(*calc, 100, true, false).NHitsSubThresholdIROC, 16);
+  BOOST_CHECK_EQUAL(getdEdx(*calc, 100, true, true).NHitsSubThresholdIROC, 15);
   for (const int charge : {10, 1000}) {
     const auto other = getdEdx(*calc, charge);
     BOOST_CHECK_CLOSE(other.dEdxTotTPC, same.dEdxTotTPC, 1e-3);

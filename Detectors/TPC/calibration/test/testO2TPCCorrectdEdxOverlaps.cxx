@@ -117,6 +117,45 @@ struct Event {
 
 const auto always = [](int) { return true; };
 
+BOOST_AUTO_TEST_CASE(ClusterInTheGap)
+{
+  constexpr int MissingRow = 30;
+  constexpr int NextCluster = Event::NRows - 1 - MissingRow; // of the track after the gap, the rows go down
+  const auto notMissing = [](const int row) { return row != MissingRow; };
+  const float pad = o2::gpu::GPUTPCGeometry::PadWidth(MissingRow);
+  struct Case {
+    float distancePad;
+    float distanceTime;
+    bool isFree; // cluster without track
+    bool isTaken;
+  };
+  for (const auto& c : {Case{1.f, 0.f, false, true}, Case{0.f, 1.f, true, true}, Case{4.f, 0.f, false, false}, Case{0.f, 4.f, true, false}}) {
+    Event event;
+    event.addTrack(1.f, 1000.f, notMissing);
+    if (c.isFree) {
+      event.points.push_back({-1, MissingRow, Event::getPad(MissingRow, 1.f + c.distancePad * pad), 1000.f + c.distanceTime});
+    } else {
+      event.addTrack(1.f + c.distancePad * pad, 1000.f + c.distanceTime, always);
+    }
+    event.build();
+    const auto overlaps = event.overlaps.getOverlaps(0);
+    for (int i = 0; i < static_cast<int>(overlaps.size()); ++i) {
+      BOOST_CHECK_EQUAL(overlaps[i].isGapTaken, c.isTaken && i == NextCluster);
+    }
+    for (int track = 1; track < event.nTracks; ++track) {
+      for (const auto& overlap : event.overlaps.getOverlaps(track)) {
+        BOOST_CHECK(!overlap.isGapTaken);
+      }
+    }
+  }
+  Event event;
+  event.addTrack(1.f, 1000.f, notMissing); // nothing in this row at all
+  event.build();
+  for (const auto& overlap : event.overlaps.getOverlaps(0)) {
+    BOOST_CHECK(!overlap.isGapTaken);
+  }
+}
+
 BOOST_AUTO_TEST_CASE(TrackAlone)
 {
   Event event;

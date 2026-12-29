@@ -36,6 +36,7 @@ struct ClusterOverlap {
   float tracks = 0.f; ///< charge from other tracks / own charge
   float free = 0.f;   ///< charge of the clusters without track inside the cluster / charge of the cluster
   float weight = 1.f; ///< weight from the distance of the cluster to the track
+  bool isGapTaken = false; ///< the track has no cluster in a row before this one (in the order of the cluster references), but there is another cluster at its place: the signal was not below threshold
 
   /// \return charge from others / own charge
   /// \param charge charge of the cluster with all other corrections
@@ -89,7 +90,7 @@ class CorrectdEdxOverlaps
     float tanPhi; ///< dy/dx in the sector, 0 if the position is not interpolated
     uint32_t track;
     int32_t cluster;  ///< index of the cluster in the row, -1: the track has no cluster in this row
-    uint32_t overlap; ///< index in mOverlaps
+    uint32_t overlap; ///< index in mOverlaps; without cluster: of the next cluster of the track
     bool isFurther;   ///< further cluster of the track in the same row (split cluster), the charge of the track is expected only once
   };
 
