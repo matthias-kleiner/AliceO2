@@ -58,6 +58,7 @@ o2_add_library(TPCCalibration
                        src/DigitAdd.cxx
                        src/CorrectdEdxDistortions.cxx
                        src/CorrectdEdxOverlaps.cxx
+                       src/CorrectClusterIonTail.cxx
                        src/dEdxOverlapParam.cxx
                        src/PressureTemperatureHelper.cxx
                        src/CMVContainer.cxx
@@ -122,6 +123,7 @@ o2_target_root_dictionary(TPCCalibration
                                   include/TPCCalibration/DigitAdd.h
                                   include/TPCCalibration/CorrectdEdxDistortions.h
                                   include/TPCCalibration/CorrectdEdxOverlaps.h
+                                  include/TPCCalibration/CorrectClusterIonTail.h
                                   include/TPCCalibration/dEdxOverlapParam.h
                                   include/TPCCalibration/PressureTemperatureHelper.h
                                   include/TPCCalibration/CMVContainer.h
@@ -194,6 +196,13 @@ o2_add_test(CorrectdEdxOverlaps
             COMPONENT_NAME calibration
             PUBLIC_LINK_LIBRARIES O2::TPCCalibration
             SOURCES test/testO2TPCCorrectdEdxOverlaps.cxx
+            ENVIRONMENT O2_ROOT=${CMAKE_BINARY_DIR}/stage
+            LABELS tpc)
+
+o2_add_test(CorrectClusterIonTail
+            COMPONENT_NAME calibration
+            PUBLIC_LINK_LIBRARIES O2::TPCCalibration
+            SOURCES test/testO2TPCCorrectClusterIonTail.cxx
             ENVIRONMENT O2_ROOT=${CMAKE_BINARY_DIR}/stage
             LABELS tpc)
 

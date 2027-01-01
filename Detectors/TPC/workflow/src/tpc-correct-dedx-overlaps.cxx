@@ -36,6 +36,7 @@ void customize(std::vector<ConfigParamSpec>& workflowOptions)
   std::vector<ConfigParamSpec> options{
     {"no-pad-weights", VariantType::Bool, false, {"do not weight the clusters with the charge resolution of their pad"}},
     {"exclude-stacks", VariantType::String, "", {"GEM stacks which are not used, comma-separated <sector>:<stack>, e.g. 11:0 for the IROC of A11; not possible with no-pad-weights"}},
+    {"correct-ion-tail", VariantType::Bool, false, {"subtract the ion tails of earlier signals from the charge of the clusters first, if the filter was not active in the CRUs (settings of the front-end electronics of the run); only for data"}},
     {"keep-original-dedx", VariantType::Bool, false, {"copy the dE/dx of the tracker to the alternative dE/dx of the track, to compare both"}},
     {"tpc-mc-time-gain", VariantType::Bool, false, {"use time gain calibration for MC (true) or for data (false)"}},
     {"tpc-deadMap-sources", VariantType::Int, -1, {"Sources to consider for TPC dead channel map creation; -1=all, 0=deactivated; as for the tracker"}},
@@ -52,6 +53,7 @@ WorkflowSpec defineDataProcessing(ConfigContext const& context)
   config.usePadWeights = !context.options().get<bool>("no-pad-weights");
   config.excludedStacks = o2::tpc::utils::parseStacks(context.options().get<std::string>("exclude-stacks"));
   config.keepOriginaldEdx = context.options().get<bool>("keep-original-dedx");
+  config.correctIonTail = context.options().get<bool>("correct-ion-tail");
   config.useMCTimeGain = context.options().get<bool>("tpc-mc-time-gain");
   config.deadMapSources = context.options().get<int>("tpc-deadMap-sources");
   if (!config.usePadWeights && !config.excludedStacks.empty()) {

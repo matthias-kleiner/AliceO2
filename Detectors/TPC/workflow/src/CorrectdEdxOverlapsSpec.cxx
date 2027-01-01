@@ -43,6 +43,7 @@
 #include "TPCBaseRecSim/CDBTypes.h"
 #include "TPCBaseRecSim/DeadChannelMapCreator.h"
 #include "TPCCalibration/CalculatedEdx.h"
+#include "TPCCalibration/CorrectClusterIonTail.h"
 #include "TPCCalibration/CorrectdEdxOverlaps.h"
 #include "TPCCalibration/VDriftHelper.h"
 #include "TPCFastTransformPOD.h"
@@ -63,6 +64,7 @@ class CorrectdEdxOverlapsDevice : public Task
     o2::base::GRPGeomHelper::instance().setRequest(mGRPGeomRequest);
     const int nThreads = std::max(1, ic.options().get<int>("threads"));
     mOverlaps.setNThreads(nThreads);
+    mIonTail.setNThreads(nThreads);
     for (int i = 0; i < nThreads; ++i) {
       mCalculators.emplace_back(std::make_unique<CalculatedEdx>())->setPropagateParams(true);
     }
@@ -78,7 +80,10 @@ class CorrectdEdxOverlapsDevice : public Task
     if (mConfig.usePadWeights) {
       mSettings.correctionMask = mSettings.correctionMask | CorrectionFlags::PadWeights;
     }
-    LOGP(info, "Correcting the dE/dx for overlapping tracks with {} threads, {} weights of the pads, {} GEM stacks excluded", nThreads, mConfig.usePadWeights ? "with" : "without", mConfig.excludedStacks.size());
+    LOGP(info, "Correcting the dE/dx for overlapping tracks with {} threads, {} weights of the pads, {} GEM stacks excluded, {} correction of the ion tail", nThreads, mConfig.usePadWeights ? "with" : "without", mConfig.excludedStacks.size(), mConfig.correctIonTail ? "with" : "without");
+    if (mConfig.correctIonTail && mConfig.useMCTimeGain) {
+      LOGP(warning, "Correction of the ion tail together with the time gain of MC: simulated clusters have an ion tail only if it was switched on in the digitisation");
+    }
   }
 
   void run(ProcessingContext& pc) final
@@ -93,7 +98,9 @@ class CorrectdEdxOverlapsDevice : public Task
     auto tracksOut = pc.outputs().make<TrackTPC>(Output{gDataOriginTPC, "TRACKS", 0}, tracksIn.size());
 
     mOverlaps.setTPCVDrift(mVDriftHelper.getVDriftObject());
-    mOverlaps.process(clusters->clusterIndex, tracksIn, referencesIn);
+    const auto& clusterIndex = mConfig.correctIonTail ? mIonTail.process(clusters->clusterIndex) : clusters->clusterIndex;
+    const std::chrono::duration<float> timeIonTail = std::chrono::steady_clock::now() - start;
+    mOverlaps.process(clusterIndex, tracksIn, referencesIn);
 
     const auto& corrMap = o2::gpu::TPCFastTransformPOD::get(pc.inputs().get<const char*>("corrMap"));
     const float bz = o2::gpu::GPUO2InterfaceUtils::getNominalGPUBz(*o2::base::GRPGeomHelper::instance().getGRPMagField());
@@ -101,7 +108,7 @@ class CorrectdEdxOverlapsDevice : public Task
       calculator->setCalibration(mCalib);
       calculator->setTPCCorrMap(corrMap);
       calculator->setFieldNominalGPUBz(bz);
-      calculator->setMembers(referencesIn, clusters->clusterIndex, tracksIn);
+      calculator->setMembers(referencesIn, clusterIndex, tracksIn);
     }
 
     constexpr size_t Chunk = 500;
@@ -139,6 +146,9 @@ class CorrectdEdxOverlapsDevice : public Task
       thread.join();
     }
 
+    if (mConfig.correctIonTail && mIonTail.isNeeded()) {
+      LOGP(info, "Ion tails subtracted from {} clusters in {:.2f} s, {:.4f} of the charge is left", clusterIndex.nClustersTotal, timeIonTail.count(), mIonTail.getRemainingCharge());
+    }
     if (nWithdEdx == 0 && !tracksIn.empty()) {
       LOGP(error, "None of the {} tracks has a dE/dx from the tracker, which is needed for the correction (GPU_global.rundEdx)", tracksIn.size());
     }
@@ -180,9 +190,15 @@ class CorrectdEdxOverlapsDevice : public Task
       mDeadMapCreator.finalizeDeadChannelMap();
       mCalib.setDeadChannelMap(mDeadMapCreator.getDeadChannelMap());
     } else if (matcher == ConcreteDataMatcher(gDataOriginTPC, "TPCRUNINFO", 0)) {
-      mDeadMapCreator.setDeadChannelMapFEEConfig(*static_cast<const FEEConfig*>(obj));
-      mDeadMapCreator.finalizeDeadChannelMap();
-      mCalib.setDeadChannelMap(mDeadMapCreator.getDeadChannelMap());
+      const auto& feeConfig = *static_cast<const FEEConfig*>(obj);
+      if (mDeadMapCreator.useSource(SourcesDeadMap::FEEConfig)) {
+        mDeadMapCreator.setDeadChannelMapFEEConfig(feeConfig);
+        mDeadMapCreator.finalizeDeadChannelMap();
+        mCalib.setDeadChannelMap(mDeadMapCreator.getDeadChannelMap());
+      }
+      if (mConfig.correctIonTail) {
+        mIonTail.setFEEConfig(feeConfig);
+      }
     } else {
       return;
     }
@@ -203,7 +219,7 @@ class CorrectdEdxOverlapsDevice : public Task
     if (mDeadMapCreator.useSource(SourcesDeadMap::IDCPadStatus)) {
       pc.inputs().get<CalDet<PadFlags>*>("tpcidcpadflags");
     }
-    if (mDeadMapCreator.useSource(SourcesDeadMap::FEEConfig)) {
+    if (mConfig.correctIonTail || mDeadMapCreator.useSource(SourcesDeadMap::FEEConfig)) {
       pc.inputs().get<FEEConfig*>("tpcruninfo");
     }
   }
@@ -211,6 +227,7 @@ class CorrectdEdxOverlapsDevice : public Task
   std::shared_ptr<o2::base::GRPGeomRequest> mGRPGeomRequest;
   CorrectdEdxOverlapsConfig mConfig;
   dEdxSettings mSettings{};
+  CorrectClusterIonTail mIonTail{};
   CorrectdEdxOverlaps mOverlaps{};
   CalibdEdxContainer mCalib{};                              ///< calibration used by all threads
   std::vector<std::unique_ptr<CalculatedEdx>> mCalculators; ///< one per thread
@@ -236,7 +253,7 @@ DataProcessorSpec getCorrectdEdxOverlapsSpec(const CorrectdEdxOverlapsConfig& co
   if ((deadMapSources & SourcesDeadMap::IDCPadStatus) == SourcesDeadMap::IDCPadStatus) {
     inputs.emplace_back("tpcidcpadflags", gDataOriginTPC, "IDCPADFLAGS", 0, Lifetime::Condition, ccdbParamSpec(path(CDBType::CalIDCPadStatusMapA), {}, 1)); // time-dependent
   }
-  if ((deadMapSources & SourcesDeadMap::FEEConfig) == SourcesDeadMap::FEEConfig) {
+  if (config.correctIonTail || (deadMapSources & SourcesDeadMap::FEEConfig) == SourcesDeadMap::FEEConfig) {
     inputs.emplace_back("tpcruninfo", gDataOriginTPC, "TPCRUNINFO", 0, Lifetime::Condition, ccdbParamSpec(path(CDBType::ConfigRunInfo)));
   }
   VDriftHelper::requestCCDBInputs(inputs);
