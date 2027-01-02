@@ -144,6 +144,8 @@ void MIPTrackFilterDevice::run(ProcessingContext& pc)
   o2::math_utils::Point3D<float> vertex = mVtx.getXYZ();
 
   if (useGlobalTracks) {
+    // a track can be assigned to several vertices: use it only once
+    std::vector<bool> isSelected(nTracks);
     auto trackIndex = recoData.getPrimaryVertexMatchedTracks(); // Global ID's for associated tracks
     auto vtxRefs = recoData.getPrimaryVertexMatchedTrackRefs(); // references from vertex to these track IDs
     // a track is stored only with its most complete source, so all sources with an ITS-TPC match are needed
@@ -170,7 +172,8 @@ void MIPTrackFilterDevice::run(ProcessingContext& pc)
           auto gidTPC = recoData.getTPCContributorGID(vid);
           if (gidTPC.isSourceSet()) {
             const auto idxTPC = gidTPC.getIndex();
-            if (mCuts.goodTrack(tracksTPC[idxTPC]) && acceptDCA(tracksTPC[idxTPC], vertex, true)) {
+            if (!isSelected[idxTPC] && mCuts.goodTrack(tracksTPC[idxTPC]) && acceptDCA(tracksTPC[idxTPC], vertex, true)) {
+              isSelected[idxTPC] = true;
               indices.emplace_back(idxTPC);
             }
           }
