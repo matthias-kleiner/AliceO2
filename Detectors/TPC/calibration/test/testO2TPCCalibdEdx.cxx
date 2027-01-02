@@ -10,7 +10,7 @@
 // or submit itself to any jurisdiction.
 
 /// \file  testO2TPCCalibdEdx.cxx
-/// \brief this task tests the fits of the time gain calibration: fits in snp
+/// \brief this task tests the fits of the time gain calibration: fits in snp, window of the Gaussian fits
 
 #define BOOST_TEST_MODULE Test TPC CalibdEdx class
 #define BOOST_TEST_MAIN
@@ -92,6 +92,25 @@ double getCorrection(const CalibdEdx& calib, const StackID& stack, double tgl, d
   return calib.getCalib().getCorrection(stack, charge, tgl * conf_dedx_corr::TglScale[stack.type], snp);
 }
 
+/// \return largest relative difference between the correction and the position of the peak for the selected stacks
+double getLargestError(const CalibdEdx& calib, const Function& dEdx, const std::function<bool(const StackID&)>& select)
+{
+  double largest = 0;
+  for (int sector = 0; sector < SECTORSPERSIDE * SIDES; ++sector) {
+    for (int type = 0; type < GEMSTACKSPERSECTOR; ++type) {
+      const StackID stack{sector, static_cast<GEMstack>(type)};
+      for (const double tgl : {0.1, 0.5, 0.9}) {
+        for (const auto charge : {ChargeType::Max, ChargeType::Tot}) {
+          if (select(stack)) {
+            largest = std::max(largest, std::abs(getCorrection(calib, stack, tgl, 0, charge) / dEdx(stack, tgl, 0) - 1));
+          }
+        }
+      }
+    }
+  }
+  return largest;
+}
+
 const StackID TestStack{5, OROC1gem};
 
 BOOST_AUTO_TEST_CASE(CalibdEdx_fitSnp)
@@ -103,6 +122,17 @@ BOOST_AUTO_TEST_CASE(CalibdEdx_fitSnp)
   for (const double snp : {-0.8, 0., 0.8}) {
     BOOST_CHECK_SMALL(getCorrection(calib, TestStack, 0.5, snp) / dEdx(TestStack, 0.5, snp) - 1, Tolerance);
   }
+}
+
+BOOST_AUTO_TEST_CASE(CalibdEdx_startWindow)
+{
+  // the window of the first Gaussian fit starts at 0.7 times the center of the bin with the maximum: 0.708 here.
+  // The additional tracks are in the bin below, 0.680 - 0.703
+  const double peak = 1.0114;
+  const auto dEdx = [peak](const StackID&, double, double) { return peak; };
+  auto calib = makeCalib(dEdx, [](const StackID&, double, double) { return EntriesPerBin; }, false, 1000, 0.69, 0.04);
+  calib.finalize();
+  BOOST_CHECK_SMALL(getLargestError(calib, dEdx, [](const StackID&) { return true; }), 1e-3);
 }
 
 } // namespace o2::tpc
