@@ -17,6 +17,7 @@
 
 #include "DataFormatsTPC/Defs.h"
 #include "DataFormatsTPC/ClusterNative.h"
+#include "Framework/Logger.h"
 #include "TPCBase/Mapper.h"
 #include "TPCCalibration/TrackDump.h"
 
@@ -27,12 +28,19 @@ namespace fs = std::filesystem;
 void TrackDump::filter(const gsl::span<const TrackTPC> tracks, ClusterNativeAccess const& clusterIndex, const gsl::span<const o2::tpc::TPCClRefElem> clRefs, const gsl::span<const o2::MCCompLabel> mcLabels)
 {
   if (!mTreeDump && outputFileName.size()) {
-    mTreeDump = std::make_unique<utils::TreeStreamRedirector>(outputFileName.data(), "recreate");
+    const auto createFile = [](const std::string& fileName) {
+      auto treeDump = std::make_unique<utils::TreeStreamRedirector>(fileName.data(), "recreate");
+      if (!treeDump->GetDirectory() || treeDump->GetDirectory()->IsZombie()) {
+        LOGP(fatal, "Could not create the output file {}", fileName);
+      }
+      return treeDump;
+    };
+    mTreeDump = createFile(outputFileName);
     const auto fspath = fs::path(outputFileName);
-    const std::string path = fspath.parent_path().c_str();
+    const std::string path = fspath.has_parent_path() ? fspath.parent_path().c_str() : ".";
     const std::string baseName = fspath.stem().c_str();
     if (clusterStorageType == ClStorageType::SeparateFile || noTrackClusterType == ClUnStorageType::SeparateFile) {
-      mTreeDumpClOnly = std::make_unique<utils::TreeStreamRedirector>(fmt::format("{}/{}.cl.root", path, baseName).data(), "recreate");
+      mTreeDumpClOnly = createFile(fmt::format("{}/{}.cl.root", path, baseName));
     }
   }
 
@@ -98,6 +106,10 @@ void TrackDump::filter(const gsl::span<const TrackTPC> tracks, ClusterNativeAcce
           auto& cltree = (*mTreeDump) << "cls";
           cltree << "cls=" << clusters
                  << "\n";
+        } else if (clusterStorageType == ClStorageType::SeparateFile && mTreeDumpClOnly) {
+          auto& cltree = (*mTreeDumpClOnly) << "cls";
+          cltree << "cls=" << clusters
+                 << "\n";
         }
       }
     }
@@ -133,8 +145,12 @@ void TrackDump::finalize()
   if (mTreeDump) {
     mTreeDump->Close();
   }
+  if (mTreeDumpClOnly) {
+    mTreeDumpClOnly->Close();
+  }
 
   mTreeDump.reset();
+  mTreeDumpClOnly.reset();
 }
 
 void TrackDump::fillClNativeAdd(ClusterNativeAccess const& clusterIndex, std::vector<ClusterNativeAdd>& clInfos, ClExcludes* excludes)
@@ -212,14 +228,14 @@ float TrackDump::ClusterNativeAdd::lyc(float vertexTime) const
 
 float TrackDump::ClusterNativeAdd::gxc(float vertexTime) const
 {
-  const LocalPosition2D l2D{lxc(), lyc()};
+  const LocalPosition2D l2D{lxc(vertexTime), lyc(vertexTime)};
   const auto g2D = Mapper::LocalToGlobal(l2D, Sector(sector));
   return g2D.x();
 }
 
 float TrackDump::ClusterNativeAdd::gyc(float vertexTime) const
 {
-  const LocalPosition2D l2D{lxc(), lyc()};
+  const LocalPosition2D l2D{lxc(vertexTime), lyc(vertexTime)};
   const auto g2D = Mapper::LocalToGlobal(l2D, Sector(sector));
   return g2D.y();
 }
