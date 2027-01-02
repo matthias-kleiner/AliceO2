@@ -196,7 +196,7 @@ class TPCDigitDumpDevice : public o2::framework::Task
   bool mRemoveCEdigits{false};
   bool mSendCEdigits{false};
   bool mUseTrigger{false};
-  uint64_t mActiveSectors{0};  ///< bit mask of active sectors
+  uint64_t mActiveSectors{0};  ///< bit mask of sectors with raw data
   std::vector<int> mSectors{}; ///< tpc sector configuration
 
   //____________________________________________________________________________
@@ -222,9 +222,15 @@ class TPCDigitDumpDevice : public o2::framework::Task
       }
     }
 
+    // digits are sent for all configured sectors, also without raw data: the receiver waits for all sectors in the mask
+    uint64_t sentSectors = 0;
+    for (auto isector : mSectors) {
+      sentSectors |= (uint64_t{0x1} << isector);
+    }
+
     for (auto isector : mSectors) {
       o2::tpc::TPCSectorHeader header{isector};
-      header.activeSectors = mActiveSectors;
+      header.activeSectors = sentSectors;
       // digit for now are transported per sector, not per lane
       output.snapshot(Output{"TPC", "DIGITS", static_cast<SubSpecificationType>(isector), header},
                       mDigitDump.getDigits(isector));

@@ -51,7 +51,7 @@ o2::framework::DataProcessorSpec getLinkZSToDigitsSpec(int channel, const std::s
     uint32_t firstBC{0};                                           ///< first bunch crossing number, required for time bin calculation
     uint32_t maxEvents{100};                                       ///< maximum number of events to process
     uint32_t processedEvents{0};                                   ///< number of processed events
-    uint64_t activeSectors{0};                                     ///< bit mask of active sectors
+    uint64_t activeSectors{0};                                     ///< bit mask of the sectors for which digits are sent
     bool isContinuous{false};                                      ///< if data is triggered or continuous
     bool quit{false};                                              ///< if workflow is ready to quit
     std::vector<int> tpcSectors{};                                 ///< tpc sector configuration
@@ -91,6 +91,9 @@ o2::framework::DataProcessorSpec getLinkZSToDigitsSpec(int channel, const std::s
     {
       processAttributes->maxEvents = static_cast<uint32_t>(ic.options().get<int>("max-events"));
       processAttributes->tpcSectors = tpcSectors;
+      for (auto isector : tpcSectors) {
+        processAttributes->activeSectors |= (uint64_t{0x1} << isector);
+      }
     }
 
     // ===| data processor |====================================================
@@ -141,8 +144,6 @@ o2::framework::DataProcessorSpec getLinkZSToDigitsSpec(int channel, const std::s
         const int sampaMapping[10] = {0, 0, 1, 1, 2, 3, 3, 4, 4, 2};
         const int channelOffset[10] = {0, 16, 0, 16, 0, 0, 16, 0, 16, 16};
 
-        processAttributes->activeSectors |= (0x1 << sector);
-
         LOGP(debug, "Specifier: {}/{}/{}", dh->dataOrigin, dh->dataDescription, dh->subSpecification);
         LOGP(debug, "Payload size: {}", payloadSize);
         LOGP(debug, "CRU: {}; linkID: {}; dataWrapperID: {}; globalLinkID: {}", cruID, linkID, dataWrapperID, globalLinkID);
@@ -191,7 +192,6 @@ o2::framework::DataProcessorSpec getLinkZSToDigitsSpec(int channel, const std::s
               }
               processAttributes->clearDigits();
 
-              processAttributes->activeSectors = 0;
               if (processAttributes->processedEvents >= processAttributes->maxEvents) {
                 LOGP(info, "Maximum number of events reached ({}), no more processing will be done", processAttributes->maxEvents);
                 processAttributes->quit = true;
