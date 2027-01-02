@@ -71,6 +71,8 @@ CalibdEdx::CalibdEdx(const CalibdEdx& other)
   mFitLowCutFactor = other.mFitLowCutFactor;
   mFitPasses = other.mFitPasses;
   mTFID = other.mTFID;
+  mSigmaUpper = other.mSigmaUpper;
+  mSigmaLower = other.mSigmaLower;
 
   mHist = other.mHist;
   mCalib = other.mCalib;
@@ -170,6 +172,17 @@ void CalibdEdx::fill(const gsl::span<const TrackTPC> tracks)
   for (const auto& track : tracks) {
     fill(track);
   }
+}
+
+void CalibdEdx::fill(const TFIDInfo& tfid, const gsl::span<const TrackTPC> tracks, const CalibdEdxCorrection& calibIn)
+{
+  const StackID stackID{0, GEMstack::IROCgem};
+  const bool isNew = mCalibIn.getEntries(stackID, ChargeType::Tot) != calibIn.getEntries(stackID, ChargeType::Tot);
+  mCalibIn = calibIn;
+  if (isNew) {
+    LOGP(info, "Updating TimeGain with {} dimensions and mean qTot Params {} at TF {}", mCalibIn.getDims(), utils::elementsToString(mCalibIn.getMeanParams(ChargeType::Tot)), tfid.tfCounter);
+  }
+  fill(tfid, tracks);
 }
 
 void CalibdEdx::merge(const CalibdEdx* other)
@@ -373,19 +386,20 @@ void CalibdEdx::fitHistGaus(TLinearFitter& fitter, CalibdEdxCorrection& corr, co
   auto start = timer::now();
   const bool projSectors = stackMean != nullptr;
   constexpr int sectors = SECTORSPERSIDE * SIDES;
-  for (int iSnp = 0; iSnp < mHist.axis(ax::Snp).size(); ++iSnp) {
-    const int iSecEnd = projSectors ? 1 : mHist.axis(ax::Sector).size();
-    for (int iSec = 0; iSec < iSecEnd; ++iSec) {
-      for (int iStack = 0; iStack < mHist.axis(ax::Stack).size(); ++iStack) {
-        for (int iCharge = 0; iCharge < mHist.axis(ax::Charge).size(); ++iCharge) {
+  const int iSecEnd = projSectors ? 1 : mHist.axis(ax::Sector).size();
+  for (int iSec = 0; iSec < iSecEnd; ++iSec) {
+    for (int iStack = 0; iStack < mHist.axis(ax::Stack).size(); ++iStack) {
+      for (int iCharge = 0; iCharge < mHist.axis(ax::Charge).size(); ++iCharge) {
 
-          fitter.ClearPoints();
-          StackID id{};
-          id.type = static_cast<GEMstack>(mHist.axis(ax::Stack).bin(iStack).center());
-          id.sector = static_cast<int>(mHist.axis(ax::Sector).bin(iSec).center());
-          const auto charge = static_cast<ChargeType>(mHist.axis(ax::Charge).bin(iCharge).center());
-          int entries = 0;
+        fitter.ClearPoints();
+        StackID id{};
+        id.type = static_cast<GEMstack>(mHist.axis(ax::Stack).bin(iStack).center());
+        id.sector = static_cast<int>(mHist.axis(ax::Sector).bin(iSec).center());
+        const auto charge = static_cast<ChargeType>(mHist.axis(ax::Charge).bin(iCharge).center());
+        int entries = 0;
 
+        // one fit with the points of all snp bins
+        for (int iSnp = 0; iSnp < mHist.axis(ax::Snp).size(); ++iSnp) {
           for (int iTgl = 0; iTgl < mHist.axis(ax::Tgl).size(); ++iTgl) {
             // calculate sigma vs tgl in first iteration
             // apply cut in n sigma in second iteration
@@ -490,39 +504,39 @@ void CalibdEdx::fitHistGaus(TLinearFitter& fitter, CalibdEdxCorrection& corr, co
               }
             }
           }
+        }
 
-          const int fitStatus = fitter.Eval();
-          if (fitStatus > 0) {
-            LOGP(warning, "Fit failed");
-            continue;
-          }
+        const int fitStatus = fitter.Eval();
+        if (fitStatus > 0) {
+          LOGP(warning, "Fit failed");
+          continue;
+        }
 
-          const auto paramSize = CalibdEdxCorrection::ParamSize;
-          float params[paramSize] = {0};
-          for (int param = 0; param < fitter.GetNumberFreeParameters(); ++param) {
-            params[param] = fitter.GetParameter(param);
-          }
+        const auto paramSize = CalibdEdxCorrection::ParamSize;
+        float params[paramSize] = {0};
+        for (int param = 0; param < fitter.GetNumberFreeParameters(); ++param) {
+          params[param] = fitter.GetParameter(param);
+        }
 
-          // with a projected hist, copy the fit to every sector
-          if (projSectors) {
-            for (int i = 0; i < sectors; ++i) {
-              id.sector = i;
-              const float mean = stackMean->getCorrection(id, charge);
+        // with a projected hist, copy the fit to every sector
+        if (projSectors) {
+          for (int i = 0; i < sectors; ++i) {
+            id.sector = i;
+            const float mean = stackMean->getCorrection(id, charge);
 
-              // rescale the params to get the true correction
-              float scaledParams[paramSize];
-              for (int i = 0; i < paramSize; ++i) {
-                scaledParams[i] = params[i] * mean;
-              }
-              corr.setParams(id, charge, scaledParams);
-              corr.setChi2(id, charge, fitter.GetChisquare());
-              corr.setEntries(id, charge, entries);
+            // rescale the params to get the true correction
+            float scaledParams[paramSize];
+            for (int i = 0; i < paramSize; ++i) {
+              scaledParams[i] = params[i] * mean;
             }
-          } else {
-            corr.setParams(id, charge, params);
+            corr.setParams(id, charge, scaledParams);
             corr.setChi2(id, charge, fitter.GetChisquare());
             corr.setEntries(id, charge, entries);
           }
+        } else {
+          corr.setParams(id, charge, params);
+          corr.setChi2(id, charge, fitter.GetChisquare());
+          corr.setEntries(id, charge, entries);
         }
       }
     }

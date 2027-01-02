@@ -47,7 +47,7 @@ class CalibdEdxCorrection
   {
     clear();
   }
-  CalibdEdxCorrection(std::string_view fileName) { loadFromFile(fileName); }
+  CalibdEdxCorrection(std::string_view fileName) : CalibdEdxCorrection() { loadFromFile(fileName); }
 #endif
   ~CalibdEdxCorrection() = default;
 

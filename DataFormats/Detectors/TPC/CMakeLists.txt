@@ -69,6 +69,13 @@ o2_target_root_dictionary(
           include/DataFormatsTPC/AltroSyncSignal.h)
 
 o2_add_test(
+  CalibdEdxCorrection
+  SOURCES test/test_CalibdEdxCorrection.cxx
+  COMPONENT_NAME DataFormats-TPC
+  PUBLIC_LINK_LIBRARIES O2::DataFormatsTPC
+  LABELS tpc dataformats)
+
+o2_add_test(
   ClusterNative
   SOURCES test/testClusterNative.cxx
   COMPONENT_NAME DataFormats-TPC

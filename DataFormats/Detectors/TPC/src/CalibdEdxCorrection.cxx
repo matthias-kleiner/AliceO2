@@ -36,6 +36,9 @@ void CalibdEdxCorrection::clear()
   for (auto& x : mChi2) {
     x = 0.f;
   }
+  for (auto& x : mEntries) {
+    x = 0;
+  }
   mDims = -1;
 }
 

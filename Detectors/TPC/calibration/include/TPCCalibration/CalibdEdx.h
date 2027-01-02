@@ -121,6 +121,9 @@ class CalibdEdx
   }
   void fill(const TFIDInfo& tfid, const std::vector<TrackTPC>& tracks) { fill(tfid, gsl::span(tracks)); }
 
+  /// Fill histograms, setting first the calibration which was used in the reconstruction of these tracks
+  void fill(const TFIDInfo& tfid, const gsl::span<const TrackTPC> tracks, const CalibdEdxCorrection& calibIn);
+
   const TFIDInfo& getTFID() const { return mTFID; }
 
   /// Add counts from another container.

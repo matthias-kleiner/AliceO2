@@ -56,7 +56,7 @@ class CalibratordEdx final : public o2::calibration::TimeSlotCalibration<o2::tpc
   }
   void setCuts(const TrackCuts& cuts) { mCuts = cuts; }
   void setMinEntries(int minEntries) { mMinEntries = minEntries; }
-  void setFitThresholds(int minEntriesSector, int minEntries1D, int minEntries2D) { mFitThreshold = {minEntriesSector, minEntries1D, minEntriesSector}; }
+  void setFitThresholds(int minEntriesSector, int minEntries1D, int minEntries2D) { mFitThreshold = {minEntriesSector, minEntries1D, minEntries2D}; }
   void setApplyCuts(bool apply) { mApplyCuts = apply; }
   void setElectronCut(std::tuple<float, int, float> values) { mElectronCut = values; }
   void setMaterialType(o2::base::Propagator::MatCorrType materialType) { mMatType = materialType; }
