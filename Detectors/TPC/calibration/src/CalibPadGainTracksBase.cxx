@@ -22,6 +22,10 @@
 // root includes
 #include "TFile.h"
 #include "TCanvas.h"
+#include "TMath.h"
+
+#include <algorithm>
+#include <iterator>
 
 using namespace o2::tpc;
 
@@ -272,8 +276,15 @@ void CalibPadGainTracksBase::normalize(std::vector<float>& data, const std::vect
 {
   int padStart = 0;
   for (const auto pads : nPads) {
-    auto median = TMath::Median(pads, data.data() + padStart);
-    std::for_each(data.data() + padStart, data.data() + padStart + pads, [median](auto& val) { val /= ((val > 0) && (val != 1)) ? median : 1; });
+    // pads without enough data are set to 1 in finalize(): they are not scaled and must not enter the median
+    const auto hasData = [](const float val) { return (val > 0) && (val != 1); };
+    std::vector<float> valid;
+    valid.reserve(pads);
+    std::copy_if(data.data() + padStart, data.data() + padStart + pads, std::back_inserter(valid), hasData);
+    if (!valid.empty()) {
+      const auto median = TMath::Median(valid.size(), valid.data());
+      std::for_each(data.data() + padStart, data.data() + padStart + pads, [median, hasData](auto& val) { val /= hasData(val) ? median : 1; });
+    }
     padStart += pads;
   }
 }
